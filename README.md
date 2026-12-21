@@ -36,13 +36,25 @@ Copied into `app/src/main/jniLibs/arm64-v8a/`:
 | `libtun2socks.so` | 155288 | `eb0ccd140a73c1ea997364f35a7d9a94aec50d42be0deda8713912517fec4647` |
 | `libtun2socks-udp.so` | 150480 | `92824f79ad3b2d116017b86afada3a355258e923e229ede7268df879915514e7` |
 
+Standard Xray core installed 2026-12-21 at boss order (replacing libgojni):
+- `app/src/main/jniLibs/arm64-v8a/libxray.so`: official XTLS Xray-core
+  v26.11.9 `Xray-android-arm64-v8a.zip` binary (zip sha256 verified against
+  the release `.dgst`: `edcefc25b9b3195b11e18624c8269a969d6aabc39c6298a9a5ab29de15d46f3b`;
+  binary 33,593,272 bytes, sha256
+  `dbfe83c136ebb58635f5ad4e21d1df077473aa6fc4bfa1b7ee193516d0af8255`,
+  ELF aarch64 PIE, interpreter /system/bin/linker64). Launched as an
+  executable from nativeLibraryDir like libpdnsd/libtun2socks.
+- `app/src/main/assets/geoip.dat` (2,950,563 bytes, sha256
+  `283119b5c7679d3cc9a750e1b6da693ecfd42e5d5036b57f0c2d0505f76e36f4`) and
+  `geosite.dat` (7,760,982 bytes, sha256
+  `daaae9760ab5e687845817967257a6e9883d42ac9c09f4b774a32bd5cb39b4d7`) from the
+  same release zip; copied to filesDir at runtime, `XRAY_LOCATION_ASSET`
+  points there so geo routing rules in custom configs work.
+
 Not copied:
 - `libgojni.so` (30,781,048 bytes, sha256 `dc70bfc8a4c50d874ae7361e40098fedaf96dd6157a9d6370718658fd820adfb`):
-  JNI/Go binding was rejected because only obfuscated wrappers/native signatures
-  are recoverable and the Go `Seq`/proxy (`Ia`/`Ib`) refnum lifecycle and all
-  protocol argument contracts cannot be proven correct without runtime/reverse
-  work. Bundling an unwired 30 MB binary was not useful; protocol cores remain
-  honest stubs.
+  target JNI/Go binding not bundled; boss decided a standard Xray core is
+  used instead (above).
 - `libandroidx.graphics.path.so`, `libdatastore_shared_counter.so`: supplied by
   Gradle/AndroidX dependencies, not copied.
 
@@ -105,11 +117,11 @@ an honest limitation, not a fake CONNECTED state.
 | SSH | **Real (proxy mode + VPN path wired)** | JSch 0.2.18 password SSH, local SOCKS5, SSH direct-tcpip channels. Proxy mode real; VPN mode now launches bundled pdnsd+tun2socks (runtime unproven). Inject modes rejected honestly. |
 | SSH Through DNSTT | Stub | Needs DNSTT DNS-tunnel client (UDP DNS host/port, server name, public key) carrying SSH; libgojni not wired. |
 | OpenVPN | Stub | Needs OpenVPN control/data protocol core and TUN packet handling; no OpenVPN binary bundled. |
-| VMess | Stub | Needs VMess/Xray core (UUID, TCP/WS/gRPC, TLS/SNI, mux/inject) + SOCKS inbound. |
-| VLess | Stub | Needs VLess/Xray core with evidenced transport/TLS/mux/inject fields. |
-| Trojan | Stub | Needs Trojan/TLS credential protocol core. |
-| Shadowsocks | Stub | Needs Shadowsocks AEAD core matching original template (`2022-blake3-aes-128-gcm`); no editable method field was evidenced. |
-| V2Ray Custom Config | Stub | Validated/stored raw JSON only; no Xray/V2Ray engine to run it. |
+| VMess | **Real via standard Xray** | XrayClient generates config (UUID, TCP/WS/gRPC, TLS/SNI, mux) + SOCKS inbound; inject rejected honestly. Runtime unproven. |
+| VLess | **Real via standard Xray** | UUID, TCP/WS/gRPC, TLS/SNI, mux; no Reality/flow fields exist in the profile, so none is generated. Inject rejected. Runtime unproven. |
+| Trojan | **Real via standard Xray** | Password/UUID credential, TLS always, TCP/WS/gRPC, SNI. Inject rejected. Runtime unproven. |
+| Shadowsocks | **Real via standard Xray** | Method `2022-blake3-aes-128-gcm` from original template (no editable method field); password must be a valid 2022 key. Runtime unproven. |
+| V2Ray Custom Config | **Real via standard Xray** | Raw JSON run by Xray; inbounds replaced with the app SOCKS inbound on settings.socks5Port so tun2socks can reach it. Runtime unproven. |
 
 ## UI/UX / settings / data
 
@@ -133,7 +145,10 @@ an honest limitation, not a fake CONNECTED state.
 - Build target: GitHub Actions JDK 17 + Gradle 8.9, AGP 8.7.3, Kotlin 2.0.21,
   Compose BOM 2024.10.01, JSch `com.github.mwiede:jsch:0.2.18`.
 - Gradle compile-only test passed 2026-12-21 on VPS3 (JDK 17, Android SDK 35): gradlew :app:compileDebugKotlin BUILD SUCCESSFUL in 2m 48s, 15 tasks. Warnings only: extractNativeLibs manifest attribute, deprecated Icons.Filled.ArrowBack. No assemble/APK, no commit/push, runtime unproven.
-- libgojni is the Xray core library; boss decided 2026-12-21 a standard Xray core may be used instead of the target libgojni.so. Wiring standard Xray (VMess/VLess/Trojan/Shadowsocks/Custom) is the next step, not yet done; those cores remain stubs.
+- Standard Xray v26.11.9 installed and wired 2026-12-21 (see above); sample
+  generated configs for VMess-WS-TLS, VLess-gRPC-TLS, Trojan-TCP-TLS and
+  Shadowsocks-2022 passed `xray run -test` with the same-version linux
+  binary on VPS 3. Android runtime still unproven until boss tests an APK.
 - Static checks performed: full Kotlin/XML reread, package/import/R scan,
   bracket/import checks, manifest component/resource checks, XML parse,
   destination lib sha256 comparison, target DEX/binary strings inspection for

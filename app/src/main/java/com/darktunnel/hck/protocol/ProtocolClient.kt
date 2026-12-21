@@ -74,42 +74,6 @@ class SshDnsttClient : StubProtocolClient(
         "which is not bundled here."
 )
 
-/** V2Ray VMess client. TODO: real VMess/Xray protocol core. */
-class VmessClient : StubProtocolClient(
-    TunnelProtocol.VMESS,
-    "needs a VMess/Xray core (UUID auth, TCP/WebSocket/gRPC transport, TLS/SNI, " +
-        "mux and inject settings from the profile) plus a local SOCKS5 inbound."
-)
-
-/** V2Ray VLess client. TODO: real VLess/Xray protocol core. */
-class VlessClient : StubProtocolClient(
-    TunnelProtocol.VLESS,
-    "needs a VLess/Xray core (UUID auth, TCP/WebSocket/gRPC transport, TLS/SNI, " +
-        "mux and inject settings from the profile) plus a local SOCKS5 inbound."
-)
-
-/** V2Ray Trojan client. TODO: real Trojan protocol core. */
-class TrojanClient : StubProtocolClient(
-    TunnelProtocol.TROJAN,
-    "needs a Trojan protocol core (credential/UUID auth over TLS, TCP/WebSocket/gRPC " +
-        "transport, SNI, mux and inject settings) plus a local SOCKS5 inbound."
-)
-
-/** Shadowsocks client. TODO: real Shadowsocks AEAD core. */
-class ShadowsocksClient : StubProtocolClient(
-    TunnelProtocol.SHADOWSOCKS,
-    "needs a Shadowsocks core matching the original V2Ray/Shadowsocks config " +
-        "template (2022-blake3-aes-128-gcm method, credential/password field, " +
-        "TCP/WebSocket/gRPC transport and inject settings) plus a local SOCKS inbound."
-)
-
-/** V2Ray with a raw user-supplied JSON config. TODO: real Xray core. */
-class V2RayCustomClient : StubProtocolClient(
-    TunnelProtocol.V2RAY_CUSTOM_CONFIG,
-    "needs an Xray/V2Ray core that parses the raw JSON config stored in the " +
-        "profile and exposes a local SOCKS inbound."
-)
-
 /** OpenVPN client. TODO: real OpenVPN protocol core + TUN integration. */
 class OpenVpnClient : StubProtocolClient(
     TunnelProtocol.OPENVPN,
@@ -123,10 +87,10 @@ object ProtocolClientFactory {
         TunnelProtocol.SSH -> SshClient()
         TunnelProtocol.SSH_DNSTT -> SshDnsttClient()
         TunnelProtocol.OPENVPN -> OpenVpnClient()
-        TunnelProtocol.VMESS -> VmessClient()
-        TunnelProtocol.VLESS -> VlessClient()
-        TunnelProtocol.TROJAN -> TrojanClient()
-        TunnelProtocol.SHADOWSOCKS -> ShadowsocksClient()
-        TunnelProtocol.V2RAY_CUSTOM_CONFIG -> V2RayCustomClient()
+        TunnelProtocol.VMESS -> XrayClient(TunnelProtocol.VMESS)
+        TunnelProtocol.VLESS -> XrayClient(TunnelProtocol.VLESS)
+        TunnelProtocol.TROJAN -> XrayClient(TunnelProtocol.TROJAN)
+        TunnelProtocol.SHADOWSOCKS -> XrayClient(TunnelProtocol.SHADOWSOCKS)
+        TunnelProtocol.V2RAY_CUSTOM_CONFIG -> XrayClient(TunnelProtocol.V2RAY_CUSTOM_CONFIG)
     }
 }

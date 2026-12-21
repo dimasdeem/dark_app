@@ -303,7 +303,12 @@ class TunnelVpnService : VpnService() {
                 ?: "${profile.protocol.label} connection failed (protocol core unavailable in this rebuild)"
             client.disconnect()
             clearActiveClient(client)
-            val retryable = profile.protocol == TunnelProtocol.SSH
+            val retryable = profile.protocol == TunnelProtocol.SSH ||
+                profile.protocol == TunnelProtocol.VMESS ||
+                profile.protocol == TunnelProtocol.VLESS ||
+                profile.protocol == TunnelProtocol.TROJAN ||
+                profile.protocol == TunnelProtocol.SHADOWSOCKS ||
+                profile.protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
             return ConnectOutcome.Failed(error, retryable)
         }
 
