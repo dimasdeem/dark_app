@@ -1,4 +1,4 @@
-name: Build debug APK
+name: Build release APK
 
 on:
   push:
@@ -22,11 +22,11 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace
+      - name: Build release APK
+        run: gradle :app:assembleRelease --stacktrace
 
-      - name: Upload APK
+      - name: Upload release APK
         uses: actions/upload-artifact@v4
         with:
-          name: darktunnel-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: darktunnel-release-arm64-v8a
+          path: app/build/outputs/apk/release/*.apk

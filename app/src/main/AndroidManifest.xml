@@ -47,7 +47,8 @@
             android:name=".vpn.TunnelVpnService"
             android:exported="false"
             android:permission="android.permission.BIND_VPN_SERVICE"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse"
+            android:process=":native">
             <intent-filter>
                 <action android:name="android.net.VpnService" />
             </intent-filter>
@@ -58,7 +59,8 @@
 
         <receiver
             android:name=".vpn.VpnNotificationReceiver"
-            android:exported="false" />
+            android:exported="false"
+            android:process=":native" />
     </application>
 
 </manifest>

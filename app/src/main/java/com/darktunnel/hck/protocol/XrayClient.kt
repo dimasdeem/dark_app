@@ -2,7 +2,6 @@ package com.darktunnel.hck.protocol
 
 import com.darktunnel.hck.DarkTunnelApplication
 import com.darktunnel.hck.model.AppSettings
-import com.darktunnel.hck.model.InjectMode
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.model.V2RayTransportNetwork
@@ -22,25 +21,53 @@ import java.net.Socket
 import kotlin.concurrent.thread
 
 /**
- * Standard Xray-core client (official XTLS release, android arm64-v8a),
- * bundled as `jniLibs/arm64-v8a/libxray.so` and launched as a PIE executable
- * from nativeLibraryDir, the same pattern as libpdnsd/libtun2socks.
+ * Custom DeemXray arm64-v8a core (nativeLibraryDir/libxray.so).
  *
- * Serves VMess, VLess, Trojan, Shadowsocks and V2Ray Custom Config. The
- * generated config exposes a local SOCKS5 inbound on settings.socks5Port,
- * which tun2socks (VPN mode) or local apps (proxy mode) connect to.
- * geoip.dat/geosite.dat ship in assets and are copied to filesDir so custom
- * configs using geo routing rules work.
+ * DeemXray invocation is deliberately different from standard Xray:
+ *  - ProcessBuilder contains ONLY the libxray.so path, with no arguments.
+ *  - Config JSON is written to the process stdin, flushed, and stdin closed.
+ *  - XRAY_LOCATION_ASSET points to filesDir where geoip.dat/geosite.dat are
+ *    extracted from assets before the core starts.
+ *
+ * Serves VMess, VLess, Trojan, Shadowsocks and raw V2Ray Custom Config. The
+ * resolved local SOCKS port (settings or an existing custom-config SOCKS
+ * inbound) is exposed via localSocksPort for tun2socks and readiness checks.
  */
 class XrayClient(
     override val protocol: TunnelProtocol
 ) : ProtocolClient {
 
+    private data class PreparedConfig(
+        val json: String,
+        val socksPort: Int
+    )
+
+    private class OutputCapture {
+        private val lock = Any()
+        private val buffer = StringBuilder()
+
+        fun append(line: String) {
+            synchronized(lock) {
+                buffer.append(line).append('\n')
+                if (buffer.length > MAX_CAPTURE_CHARS) {
+                    buffer.delete(0, buffer.length - MAX_CAPTURE_CHARS)
+                }
+            }
+        }
+
+        fun text(): String = synchronized(lock) { buffer.toString().trim() }
+
+        private companion object {
+            const val MAX_CAPTURE_CHARS = 3000
+        }
+    }
+
     private companion object {
-        const val XRAY_VERSION = "26.11.9"
         const val SOCKS_WAIT_TIMEOUT_MS = 15_000L
-        const val CONFIG_TEST_TIMEOUT_MS = 10_000L
         const val MAX_LOG_LINES = 80
+        const val GEO_MARKER_VERSION = "deemxray-arm64-v8a-geo-20261221"
+        const val GEOIP_EXPECTED_SIZE = 2_950_563L
+        const val GEOSITE_EXPECTED_SIZE = 7_760_982L
     }
 
     @Volatile
@@ -52,84 +79,111 @@ class XrayClient(
     @Volatile
     private var failure: String? = null
 
+    @Volatile
+    private var resolvedSocksPort = 0
+
+    @Volatile
+    private var currentCapture: OutputCapture? = null
+
     override val lastError: String?
         get() = failure
 
+    override val localSocksPort: Int
+        get() = resolvedSocksPort
+
     override fun isConnected(): Boolean {
         val proc = process ?: return false
-        return active && isAlive(proc)
+        if (!active) return false
+        if (isAlive(proc)) return true
+        if (failure == null) {
+            failure = processExitMessage(proc, currentCapture)
+        }
+        return false
     }
 
     override suspend fun connect(profile: TunnelProfile, settings: AppSettings): Boolean =
         withContext(Dispatchers.IO) {
             disconnect()
             failure = null
-
-            if (profile.injectEnabled && profile.injectMode != InjectMode.DISABLE) {
-                failure = "${protocol.label} inject mode '${profile.injectMode.label}' " +
-                    "is not implemented in this rebuild"
-                AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "inject not implemented")
-                return@withContext false
-            }
+            resolvedSocksPort = 0
+            currentCapture = null
 
             val ctx = DarkTunnelApplication.appContext
-            if (ctx == null) {
-                failure = "Application context is unavailable"
-                AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "no context")
-                return@withContext false
-            }
+                ?: run {
+                    failure = "Application context is unavailable"
+                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "no context")
+                    return@withContext false
+                }
 
-            val config = try {
+            val prepared = try {
                 buildConfig(profile, settings)
             } catch (t: Throwable) {
-                failure = "${protocol.label} config invalid: ${t.message?.take(160)}"
+                failure = "${protocol.label} config invalid: " +
+                    (t.message?.take(240) ?: t.javaClass.simpleName)
                 AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "config invalid")
                 return@withContext false
             }
 
+            var proc: Process? = null
             try {
                 val nativeDir = ctx.applicationInfo?.nativeLibraryDir.orEmpty()
                 val xrayBin = File(nativeDir, "libxray.so")
-                if (!xrayBin.exists()) {
-                    failure = "libxray.so is missing from nativeLibraryDir"
+                if (!ensureExecutable(xrayBin)) {
+                    failure = "libxray.so is missing or not executable in nativeLibraryDir"
                     AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "libxray missing")
                     return@withContext false
                 }
                 val filesDir = ctx.filesDir
-                if (!filesDir.exists()) filesDir.mkdirs()
-                ensureGeoAssets(ctx, filesDir)
-                val configFile = File(filesDir, "xray-config.json")
-                configFile.writeText(config.toString(), Charsets.UTF_8)
-
-                val testError = runConfigTest(xrayBin, configFile, filesDir)
-                if (testError != null) {
-                    failure = "Xray config test failed: ${testError.take(200)}"
-                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "config test failed")
+                if (!filesDir.exists() && !filesDir.mkdirs()) {
+                    failure = "Cannot create filesDir for DeemXray assets"
+                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "filesDir unavailable")
                     return@withContext false
                 }
-                if (!currentCoroutineContext().isActive) {
-                    throw CancellationException("Cancelled")
+                if (!ensureGeoAssets(ctx, filesDir)) {
+                    failure = "Required geoip.dat/geosite.dat could not be extracted from assets"
+                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "geo assets missing")
+                    return@withContext false
                 }
 
-                val builder = ProcessBuilder(
-                    xrayBin.absolutePath, "run", "-c", configFile.absolutePath
-                )
+                // DeemXray: executable path only, no arguments; JSON config goes to stdin.
+                val builder = ProcessBuilder(xrayBin.absolutePath)
                 builder.directory(filesDir)
                 builder.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
                 builder.redirectErrorStream(true)
-                val proc = builder.start()
-                process = proc
-                drainOutput(proc)
+                val started = builder.start()
+                proc = started
+                val capture = OutputCapture()
+                process = started
+                currentCapture = capture
+                drainOutput(started, capture)
 
-                val ready = waitForSocks(proc, settings.socks5Port)
+                val stdin = started.outputStream
+                try {
+                    stdin.write(prepared.json.toByteArray(Charsets.UTF_8))
+                    stdin.flush()
+                } catch (t: Throwable) {
+                    val detail = capture.text()
+                    failure = "Could not write config to DeemXray stdin: " +
+                        (t.message?.take(160) ?: t.javaClass.simpleName) +
+                        if (detail.isNotBlank()) " | output: ${detail.take(500)}" else ""
+                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "stdin write failed")
+                    disconnect()
+                    return@withContext false
+                } finally {
+                    runCatching { stdin.close() }
+                }
+
+                val ready = waitForSocks(started, prepared.socksPort)
                 if (!ready) {
-                    val exit = exitCodeOrNull(proc)
-                    failure = if (exit != null) {
-                        "Xray exited during startup (exit $exit); see Logs"
+                    val output = capture.text()
+                    failure = if (!isAlive(started)) {
+                        "DeemXray exited during startup (exit ${exitCodeOrNull(started) ?: -1})" +
+                            if (output.isNotBlank()) ": ${output.take(700)}" else ""
                     } else {
-                        "Xray SOCKS inbound did not become ready on port ${settings.socks5Port}"
+                        "DeemXray SOCKS inbound did not become ready on port ${prepared.socksPort}" +
+                            if (output.isNotBlank()) ": ${output.take(700)}" else ""
                     }
-                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "xray startup failed")
+                    AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "deemxray startup failed")
                     disconnect()
                     return@withContext false
                 }
@@ -138,19 +192,30 @@ class XrayClient(
                     throw CancellationException("Cancelled")
                 }
                 active = true
+                resolvedSocksPort = prepared.socksPort
                 AppLog.add(
                     LogLevel.INFO,
                     protocol.name,
-                    "Xray $XRAY_VERSION running for ${protocol.label}; " +
-                        "local SOCKS5 listening on 127.0.0.1:${settings.socks5Port}"
+                    "DeemXray custom arm64-v8a core running for ${protocol.label}; " +
+                        "local SOCKS5 listening on 127.0.0.1:${prepared.socksPort}"
                 )
                 true
             } catch (t: Throwable) {
+                val output = currentCapture?.text().orEmpty()
+                val startedProc = proc
+                if (startedProc != null && !isAlive(startedProc)) {
+                    AppLog.add(
+                        LogLevel.ERROR,
+                        protocol.name,
+                        "DeemXray output: ${output.take(500)}"
+                    )
+                }
                 disconnect()
                 if (t is CancellationException) throw t
-                failure = "${protocol.label} connection failed: " +
-                    (t.message?.take(160) ?: t.javaClass.simpleName)
-                AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "xray failed")
+                failure = "${protocol.label} DeemXray connection failed: " +
+                    (t.message?.take(160) ?: t.javaClass.simpleName) +
+                    if (output.isNotBlank()) " | ${output.take(400)}" else ""
+                AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "deemxray failed")
                 false
             }
         }
@@ -159,19 +224,19 @@ class XrayClient(
     override fun disconnect() {
         val wasActive = active
         active = false
+        resolvedSocksPort = 0
         val proc = process
         process = null
         if (proc != null && isAlive(proc)) {
             runCatching { proc.destroy() }
-            // Give it a moment, then force via destroy again is not available
-            // pre-API 26; destroy() sends SIGTERM which Xray handles.
             val deadline = System.currentTimeMillis() + 2_000
             while (isAlive(proc) && System.currentTimeMillis() < deadline) {
                 runCatching { Thread.sleep(50) }
             }
         }
+        currentCapture = null
         if (wasActive) {
-            AppLog.add(LogLevel.INFO, protocol.name, "Xray stopped")
+            AppLog.add(LogLevel.INFO, protocol.name, "DeemXray stopped")
         }
     }
 
@@ -183,16 +248,35 @@ class XrayClient(
         null
     }
 
-    private fun drainOutput(proc: Process) {
-        thread(isDaemon = true, name = "xray-output") {
+    private fun processExitMessage(proc: Process, capture: OutputCapture?): String {
+        val exit = exitCodeOrNull(proc)
+        val detail = capture?.text().orEmpty()
+        return "DeemXray process exited" +
+            (if (exit != null) " (exit $exit)" else "") +
+            if (detail.isNotBlank()) ": ${detail.take(500)}" else ""
+    }
+
+    private fun drainOutput(proc: Process, capture: OutputCapture) {
+        thread(isDaemon = true, name = "deemxray-output") {
             var lines = 0
             runCatching {
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    if (lines < MAX_LOG_LINES && line.isNotBlank()) {
-                        lines++
-                        AppLog.add(LogLevel.INFO, "XRAY", line.take(200))
+                proc.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isBlank()) continue
+                        capture.append(line)
+                        if (lines < MAX_LOG_LINES) {
+                            lines++
+                            AppLog.add(LogLevel.INFO, "DEEMXRAY", line.take(200))
+                        }
                     }
                 }
+            }.onFailure { t ->
+                capture.append("output read error: ${t.message ?: t.javaClass.simpleName}")
+            }
+            if (active && failure == null) {
+                failure = processExitMessage(proc, capture)
+                AppLog.add(LogLevel.ERROR, protocol.name, failure ?: "DeemXray process exited")
             }
         }
     }
@@ -213,60 +297,59 @@ class XrayClient(
         return false
     }
 
-    /** Runs `xray run -test`; returns null on success, error text otherwise. */
-    private fun runConfigTest(xrayBin: File, configFile: File, filesDir: File): String? {
-        val builder = ProcessBuilder(
-            xrayBin.absolutePath, "run", "-test", "-c", configFile.absolutePath
-        )
-        builder.directory(filesDir)
-        builder.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
-        builder.redirectErrorStream(true)
-        val proc = builder.start()
-        val output = StringBuilder()
-        val reader = thread(isDaemon = true, name = "xray-test-output") {
-            runCatching {
-                proc.inputStream.bufferedReader().forEachLine { line ->
-                    synchronized(output) {
-                        if (output.length < 2_000) output.append(line).append('\n')
-                    }
-                }
-            }
-        }
-        val deadline = System.currentTimeMillis() + CONFIG_TEST_TIMEOUT_MS
-        while (isAlive(proc) && System.currentTimeMillis() < deadline) {
-            Thread.sleep(50)
-        }
-        if (isAlive(proc)) {
-            runCatching { proc.destroy() }
-            return "config test timed out"
-        }
-        reader.join(1_000)
-        val exit = exitCodeOrNull(proc) ?: -1
-        if (exit == 0) return null
-        val text = synchronized(output) { output.toString() }.trim()
-        return text.ifBlank { "exit $exit" }
+    private fun ensureExecutable(file: File): Boolean {
+        if (!file.isFile) return false
+        if (file.canExecute()) return true
+        val changed = runCatching { file.setExecutable(true, false) }.getOrDefault(false)
+        return changed && file.canExecute()
     }
 
-    private fun ensureGeoAssets(ctx: android.content.Context, filesDir: File) {
+    private fun ensureGeoAssets(ctx: android.content.Context, filesDir: File): Boolean {
         val marker = File(filesDir, "xray-asset-version.txt")
-        val current = runCatching { marker.readText().trim() }.getOrDefault("")
-        for (name in listOf("geoip.dat", "geosite.dat")) {
+        val markerOk = runCatching { marker.readText().trim() == GEO_MARKER_VERSION }
+            .getOrDefault(false)
+        val expected = listOf(
+            "geoip.dat" to GEOIP_EXPECTED_SIZE,
+            "geosite.dat" to GEOSITE_EXPECTED_SIZE
+        )
+        for ((name, expectedSize) in expected) {
             val dest = File(filesDir, name)
-            if (current == XRAY_VERSION && dest.exists() && dest.length() > 0) continue
-            runCatching {
+            val currentOk = dest.exists() && dest.length() == expectedSize
+            if (markerOk && currentOk) continue
+            val copied = runCatching {
+                val tmp = File(filesDir, "$name.tmp.${android.os.Process.myPid()}")
                 ctx.assets.open(name).use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+                    tmp.outputStream().use { output -> input.copyTo(output) }
                 }
-            }.onFailure {
-                AppLog.add(LogLevel.WARN, protocol.name, "Could not copy $name: ${it.message}")
+                if (tmp.length() != expectedSize) {
+                    val actualSize = tmp.length()
+                    tmp.delete()
+                    error("$name size mismatch: $actualSize != $expectedSize")
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                if (!dest.exists() || dest.length() != expectedSize) {
+                    error("$name extraction failed")
+                }
+            }
+            if (copied.isFailure) {
+                AppLog.add(
+                    LogLevel.ERROR,
+                    protocol.name,
+                    "Could not copy $name from assets: ${copied.exceptionOrNull()?.message}"
+                )
+                return false
             }
         }
-        runCatching { marker.writeText(XRAY_VERSION) }
+        runCatching { marker.writeText(GEO_MARKER_VERSION, Charsets.UTF_8) }
+        return true
     }
 
     private fun socksInbound(settings: AppSettings): JSONObject = JSONObject().apply {
         put("tag", "socks-in")
-        put("listen", if (settings.allowAccessFromLan) "0.0.0.0" else "127.0.0.1")
+        put("listen", "127.0.0.1")
         put("port", settings.socks5Port)
         put("protocol", "socks")
         put("settings", JSONObject().apply {
@@ -382,14 +465,13 @@ class XrayClient(
                     put("servers", JSONArray().put(JSONObject().apply {
                         put("address", host)
                         put("port", port)
-                        // Method from the original config template evidence;
-                        // the profile has no editable method field.
                         put("method", "2022-blake3-aes-128-gcm")
                         put("password", credential)
                     }))
                 })
             }
-            else -> throw IllegalArgumentException("not an Xray protocol: $protocol")
+            TunnelProtocol.V2RAY_CUSTOM_CONFIG ->
+                throw IllegalArgumentException("custom config does not use generated outbound")
         }
         if (profile.mux &&
             (protocol == TunnelProtocol.VMESS || protocol == TunnelProtocol.VLESS)
@@ -402,30 +484,11 @@ class XrayClient(
         return out
     }
 
-    private fun buildConfig(profile: TunnelProfile, settings: AppSettings): JSONObject {
+    private fun buildConfig(profile: TunnelProfile, settings: AppSettings): PreparedConfig {
         if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
-            val raw = profile.customConfig.trim()
-            require(raw.isNotBlank()) { "V2Ray JSON config is empty" }
-            val custom = JSONObject(raw)
-            val outbounds = custom.optJSONArray("outbounds")
-            require(outbounds != null && outbounds.length() > 0) {
-                "custom config has no outbounds"
-            }
-            // The app/tun2socks need a known local SOCKS port, so the custom
-            // inbounds are replaced with the standard socks-in inbound.
-            custom.put("inbounds", JSONArray().put(socksInbound(settings)))
-            if (!custom.has("log")) {
-                custom.put("log", JSONObject().apply { put("loglevel", "warning") })
-            }
-            AppLog.add(
-                LogLevel.INFO,
-                protocol.name,
-                "Custom config loaded; inbounds replaced with SOCKS " +
-                    "127.0.0.1:${settings.socks5Port}"
-            )
-            return custom
+            return buildCustomConfig(profile, settings)
         }
-        return JSONObject().apply {
+        val config = JSONObject().apply {
             put("log", JSONObject().apply { put("loglevel", "warning") })
             put("inbounds", JSONArray().put(socksInbound(settings)))
             put("outbounds", JSONArray().apply {
@@ -439,6 +502,109 @@ class XrayClient(
                     put("protocol", "blackhole")
                 })
             })
+        }
+        validateConfigStructure(config, settings.socks5Port)
+        return PreparedConfig(config.toString(), settings.socks5Port)
+    }
+
+    private fun buildCustomConfig(profile: TunnelProfile, settings: AppSettings): PreparedConfig {
+        val raw = profile.customConfig.trim()
+        require(raw.isNotBlank()) { "V2Ray JSON config is empty" }
+        val parsed = try {
+            JSONObject(raw)
+        } catch (t: Throwable) {
+            throw IllegalArgumentException("V2Ray JSON config syntax error: ${t.message?.take(200)}")
+        }
+        val outbounds = parsed.optJSONArray("outbounds")
+        require(outbounds != null && outbounds.length() > 0) {
+            "custom config has no outbounds"
+        }
+        require((0 until outbounds.length()).any { outbounds.optJSONObject(it) != null }) {
+            "custom config outbounds are invalid"
+        }
+
+        val inbounds = parsed.optJSONArray("inbounds")
+        val existingSocks = findUsableSocksInbound(inbounds)
+        if (existingSocks != null) {
+            val listen = existingSocks.optString("listen", "").trim()
+            require(
+                listen.isBlank() ||
+                    listen == "127.0.0.1" ||
+                    listen == "0.0.0.0" ||
+                    listen == "localhost" ||
+                    listen == "::"
+            ) {
+                "existing SOCKS inbound must listen on 127.0.0.1 or 0.0.0.0 for tun2socks"
+            }
+            val port = existingSocks.optInt("port", 0)
+            validateConfigStructure(parsed, port)
+            AppLog.add(
+                LogLevel.INFO,
+                protocol.name,
+                "Custom config loaded; using existing SOCKS inbound 127.0.0.1:$port"
+            )
+            // Raw JSON is used as-is when a usable SOCKS inbound already exists.
+            return PreparedConfig(raw, port)
+        }
+        if (hasAnySocksInbound(inbounds)) {
+            throw IllegalArgumentException(
+                "existing SOCKS inbound has no usable port (must be 1..65535)"
+            )
+        }
+        // No SOCKS inbound: add the app SOCKS inbound, leave all other fields untouched.
+        val existingInbounds = inbounds ?: JSONArray()
+        existingInbounds.put(socksInbound(settings))
+        parsed.put("inbounds", existingInbounds)
+        validateConfigStructure(parsed, settings.socks5Port)
+        AppLog.add(
+            LogLevel.INFO,
+            protocol.name,
+            "Custom config loaded; added SOCKS inbound 127.0.0.1:${settings.socks5Port}"
+        )
+        return PreparedConfig(parsed.toString(), settings.socks5Port)
+    }
+
+    private fun hasAnySocksInbound(inbounds: JSONArray?): Boolean {
+        if (inbounds == null) return false
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(i) ?: continue
+            if (inbound.optString("protocol", "").equals("socks", ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun findUsableSocksInbound(inbounds: JSONArray?): JSONObject? {
+        if (inbounds == null) return null
+        for (i in 0 until inbounds.length()) {
+            val inbound = inbounds.optJSONObject(i) ?: continue
+            if (!inbound.optString("protocol", "").equals("socks", ignoreCase = true)) continue
+            val port = inbound.optInt("port", 0)
+            if (port in 1..65535) return inbound
+        }
+        return null
+    }
+
+    private fun validateConfigStructure(config: JSONObject, expectedSocksPort: Int) {
+        val outbounds = config.optJSONArray("outbounds")
+        require(outbounds != null && outbounds.length() > 0) {
+            "config has no outbounds"
+        }
+        require((0 until outbounds.length()).any { outbounds.optJSONObject(it) != null }) {
+            "config outbounds are invalid"
+        }
+        val inbounds = config.optJSONArray("inbounds")
+        val socks = findUsableSocksInbound(inbounds)
+        require(socks != null) {
+            "config has no usable SOCKS inbound"
+        }
+        require(expectedSocksPort in 1..65535) {
+            "SOCKS inbound port must be between 1 and 65535"
+        }
+        val foundPort = socks?.optInt("port", 0) ?: 0
+        require(foundPort == expectedSocksPort) {
+            "SOCKS inbound port mismatch ($foundPort != $expectedSocksPort)"
         }
     }
 }

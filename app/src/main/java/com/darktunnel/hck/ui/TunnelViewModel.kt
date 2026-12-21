@@ -1,6 +1,11 @@
 package com.darktunnel.hck.ui
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import com.darktunnel.hck.model.AppSettings
 import com.darktunnel.hck.model.ProfileStore
@@ -11,23 +16,63 @@ import com.darktunnel.hck.state.ConnectionManager
 import com.darktunnel.hck.state.ConnectionState
 import com.darktunnel.hck.state.LogEntry
 import com.darktunnel.hck.state.LogLevel
+import com.darktunnel.hck.state.ProcessIpc
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
-class TunnelViewModel(app: Application) : AndroidViewModel(app) {
-    private val profileStore = ProfileStore(app)
-    private val settingsStore = SettingsStore(app)
+class TunnelViewModel(private val appRef: Application) : AndroidViewModel(appRef) {
+    private val profileStore = ProfileStore(appRef)
+    private val settingsStore = SettingsStore(appRef)
 
     private val _profiles = MutableStateFlow(profileStore.load())
     val profiles: StateFlow<List<TunnelProfile>> = _profiles
 
-    private val _settings = MutableStateFlow(settingsStore.load().also {
-        AppLog.debugEnabled = it.debug
-    })
+    private val _settings = MutableStateFlow(settingsStore.load())
     val settings: StateFlow<AppSettings> = _settings
 
     val connection: StateFlow<ConnectionState> = ConnectionManager.state
     val logs: StateFlow<List<LogEntry>> = AppLog.entries
+
+    private val ipcReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent == null || ProcessIpc.isFromCurrentProcess(intent)) return
+            when (intent.action) {
+                ProcessIpc.ACTION_CONNECTION_STATE -> {
+                    ProcessIpc.stateFromIntent(intent)?.let { ConnectionManager.update(it) }
+                }
+                ProcessIpc.ACTION_LOG_ENTRY -> {
+                    ProcessIpc.logEntryFromIntent(intent)?.let { AppLog.addFromIpc(it) }
+                }
+            }
+        }
+    }
+
+    init {
+        // Fresh UI process reads the state/logs persisted by the :native service process.
+        ConnectionManager.update(ProcessIpc.readState(appRef))
+        AppLog.loadFromStorage(appRef)
+        val filter = IntentFilter().apply {
+            addAction(ProcessIpc.ACTION_CONNECTION_STATE)
+            addAction(ProcessIpc.ACTION_LOG_ENTRY)
+        }
+        ContextCompat.registerReceiver(
+            appRef,
+            ipcReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onCleared() {
+        runCatching { appRef.unregisterReceiver(ipcReceiver) }
+        super.onCleared()
+    }
+
+    /** Re-read persistent IPC state/logs, e.g. when the Activity resumes. */
+    fun refreshFromStorage() {
+        ConnectionManager.update(ProcessIpc.readState(appRef))
+        AppLog.loadFromStorage(appRef)
+    }
 
     fun upsertProfile(profile: TunnelProfile) {
         val current = _profiles.value
@@ -87,7 +132,6 @@ class TunnelViewModel(app: Application) : AndroidViewModel(app) {
     fun updateSettings(settings: AppSettings) {
         _settings.value = settings
         settingsStore.save(settings)
-        AppLog.debugEnabled = settings.debug
         AppLog.add(LogLevel.INFO, "Settings", "Settings saved")
     }
 

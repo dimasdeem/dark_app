@@ -13,13 +13,9 @@ import java.net.InetAddress
 data class Tun2SocksConfig(
     val tunFd: Int,
     val socks5Port: Int,
-    val httpPort: Int,
-    val udpgwPort: Int,
-    val dnsttPort: Int,
     val dnsIp: String,
     val mtu: Int,
-    val dnsSecondary: String = "",
-    val checkUdpConnection: Boolean = false
+    val dnsSecondary: String = ""
 )
 
 /**
@@ -37,8 +33,8 @@ interface Tun2SocksDriver {
 
 /**
  * Real Android driver for the target APK's arm64 helper executables:
- *  - nativeLibraryDir/libpdnsd.so   (pdnsd DNS proxy/cache, binds 0.0.0.0:3053)
- *  - nativeLibraryDir/libtun2socks.so or libtun2socks-udp.so
+ *  - nativeLibraryDir/libpdnsd.so        (pdnsd DNS proxy/cache, binds 0.0.0.0:3053)
+ *  - nativeLibraryDir/libtun2socks-udp.so (UDP relay variant, --enable-udprelay)
  *
  * The binaries are ELF PIE executables, not JNI libraries, so they are started
  * with ProcessBuilder using the argument scheme recovered from the target
@@ -90,10 +86,6 @@ private class NativeProcessDriver : Tun2SocksDriver {
             AppLog.add(LogLevel.ERROR, TAG, "Invalid SOCKS5 port: ${config.socks5Port}")
             return false
         }
-        if (config.udpgwPort !in 1..65535) {
-            AppLog.add(LogLevel.ERROR, TAG, "Invalid UDPGW port: ${config.udpgwPort}")
-            return false
-        }
         if (config.mtu !in 576..9000) {
             AppLog.add(LogLevel.ERROR, TAG, "Invalid MTU: ${config.mtu}")
             return false
@@ -121,8 +113,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
         }
         val nativeDir = File(nativeDirPath)
         val pdnsdBin = File(nativeDir, "libpdnsd.so")
-        val useUdpRelay = config.checkUdpConnection
-        val tunLibName = if (useUdpRelay) "libtun2socks-udp.so" else "libtun2socks.so"
+        val tunLibName = "libtun2socks-udp.so"
         val tun2socksBin = File(nativeDir, tunLibName)
         if (!ensureExecutable(pdnsdBin)) {
             AppLog.add(
@@ -178,12 +169,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
         val pidFile = File(filesDir, "tun2socks.pid").absolutePath
         val sockFile = File(filesDir, "tun2socks.sock").absolutePath
         val tunArgs = mutableListOf<String>()
-        if (useUdpRelay) {
-            tunArgs.add("--enable-udprelay")
-        } else {
-            tunArgs.add("--udpgw-remote-server-addr")
-            tunArgs.add("127.0.0.1:${config.udpgwPort}")
-        }
+        tunArgs.add("--enable-udprelay")
         tunArgs.addAll(
             listOf(
                 "--netif-ipaddr", "26.26.26.2",
@@ -258,7 +244,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
             builder.directory(workDir)
             builder.redirectErrorStream(true)
             val process = builder.start()
-            attachProcessLog(process, tag)
+            attachLogReader(process, tag)
             val exited = waitForExit(process, DAEMON_EXIT_TIMEOUT_MS)
             if (!exited) {
                 AppLog.add(
@@ -286,7 +272,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
         }
     }
 
-    private fun attachProcessLog(process: Process, tag: String) {
+    private fun attachLogReader(process: Process, tag: String) {
         val thread = Thread {
             var loggedLines = 0
             try {
@@ -533,22 +519,14 @@ object Tun2SocksBridge {
         socksPort: Int,
         dnsIp: String,
         mtu: Int,
-        httpPort: Int = 0,
-        udpgwPort: Int = 0,
-        dnsttPort: Int = 0,
-        dnsSecondary: String = "",
-        checkUdpConnection: Boolean = false
+        dnsSecondary: String = ""
     ): Boolean {
         val config = Tun2SocksConfig(
             tunFd = tunFd,
             socks5Port = socksPort,
-            httpPort = httpPort,
-            udpgwPort = udpgwPort,
-            dnsttPort = dnsttPort,
             dnsIp = dnsIp,
             mtu = mtu,
-            dnsSecondary = dnsSecondary,
-            checkUdpConnection = checkUdpConnection
+            dnsSecondary = dnsSecondary
         )
         val activeDriver = driver
         if (!runCatching { activeDriver.isAvailable() }.getOrDefault(false)) {

@@ -12,10 +12,8 @@ data class ImportResult(
 )
 
 /**
- * Stores profiles as one JSON array in the app's private files directory
- * (files/profiles.json). The original app used a Room database and encrypted
- * `.dark` backups; this readable JSON format is a rebuild choice and keeps
- * legacy draft keys mapped by TunnelProfile.fromJson.
+ * Stores Xray profiles as one JSON array in the app's private files directory
+ * (files/profiles.json). Legacy non-Xray profiles are ignored on load/import.
  */
 class ProfileStore(context: Context) {
     private val file = File(context.filesDir, "profiles.json")
@@ -50,9 +48,9 @@ class ProfileStore(context: Context) {
     }
 
     /**
-     * Accepts either a JSON array of profile objects, a single profile object,
-     * or plain lines of "host:port" / "host port" (imported as SSH profiles).
-     * Every imported profile receives a fresh id.
+     * Accepts a JSON array of profile objects or one profile object. Non-Xray
+     * or unknown-protocol entries are skipped; every imported Xray profile gets
+     * a fresh id.
      */
     fun importJson(text: String): ImportResult {
         val trimmed = text.trim()
@@ -64,7 +62,8 @@ class ProfileStore(context: Context) {
                 val arr = JSONArray(trimmed)
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    result.add(TunnelProfile.fromJson(obj).copy(id = UUID.randomUUID().toString()))
+                    val profile = TunnelProfile.fromJson(obj) ?: continue
+                    result.add(profile.copy(id = UUID.randomUUID().toString()))
                 }
             } catch (t: Throwable) {
                 return ImportResult(emptyList(), "Invalid JSON array: ${t.message}")
@@ -72,32 +71,20 @@ class ProfileStore(context: Context) {
         } else if (trimmed.startsWith("{")) {
             try {
                 val obj = JSONObject(trimmed)
-                result.add(TunnelProfile.fromJson(obj).copy(id = UUID.randomUUID().toString()))
+                val profile = TunnelProfile.fromJson(obj)
+                if (profile != null) {
+                    result.add(profile.copy(id = UUID.randomUUID().toString()))
+                }
             } catch (t: Throwable) {
                 return ImportResult(emptyList(), "Invalid JSON object: ${t.message}")
             }
         } else {
-            // Simple line format: host:port or host port
-            trimmed.lines().forEach { raw ->
-                val line = raw.trim()
-                if (line.isEmpty() || line.startsWith("#")) return@forEach
-                val parts = line.split(Regex("\\s+|:"), limit = 2)
-                val host = parts[0].trim()
-                val parsedPort = parts.getOrNull(1)?.trim()?.toIntOrNull()
-                val port = parsedPort?.takeIf { it in 1..65535 } ?: 22
-                if (host.isNotEmpty()) {
-                    result.add(
-                        TunnelProfile(
-                            name = host,
-                            protocol = TunnelProtocol.SSH,
-                            serverAddress = host,
-                            serverPort = port
-                        )
-                    )
-                }
-            }
+            return ImportResult(
+                emptyList(),
+                "Only Xray profile JSON (array or object) is supported"
+            )
         }
-        if (result.isEmpty()) return ImportResult(emptyList(), "No profiles found")
+        if (result.isEmpty()) return ImportResult(emptyList(), "No Xray profiles found")
         return ImportResult(result, null)
     }
 }

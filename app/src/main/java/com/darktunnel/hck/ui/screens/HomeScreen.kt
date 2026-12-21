@@ -94,16 +94,6 @@ fun HomeScreen(
         ConnectionStatus.DISCONNECTING -> stringResource(R.string.state_disconnecting)
         ConnectionStatus.ERROR -> stringResource(R.string.state_error)
     }
-    val configBanner = if (connection.status == ConnectionStatus.CONNECTED &&
-        settings.configConnectedMessage.isNotBlank()
-    ) {
-        settings.configConnectedMessage
-    } else if (settings.showConfigMessage) {
-        settings.configMessage
-    } else {
-        ""
-    }
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -211,16 +201,14 @@ fun HomeScreen(
                                 fontSize = 13.sp
                             )
                         }
-                        if (settings.showEditor) {
-                            IconButton(onClick = {
-                                selectedProfile?.let { onEditProfile(it) }
-                            }) {
-                                Icon(
-                                    Icons.Filled.Edit,
-                                    contentDescription = stringResource(R.string.action_edit),
-                                    tint = AccentBlue
-                                )
-                            }
+                        IconButton(onClick = {
+                            selectedProfile?.let { onEditProfile(it) }
+                        }) {
+                            Icon(
+                                Icons.Filled.Edit,
+                                contentDescription = stringResource(R.string.action_edit),
+                                tint = AccentBlue
+                            )
                         }
                     }
 
@@ -289,16 +277,6 @@ fun HomeScreen(
                 ),
                 fontSize = 17.sp,
                 fontWeight = FontWeight.Bold
-            )
-        }
-
-        if (configBanner.isNotBlank()) {
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = configBanner,
-                color = TextSecondary,
-                fontSize = 12.sp,
-                textAlign = TextAlign.Center
             )
         }
 

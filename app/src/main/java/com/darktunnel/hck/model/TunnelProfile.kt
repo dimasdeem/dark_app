@@ -3,14 +3,8 @@ package com.darktunnel.hck.model
 import org.json.JSONObject
 import java.util.UUID
 
-/**
- * Tunnel types matched to the original TunnelType enum labels/serial names.
- * "SSL / TLS" in the original UI is a TLS option, not a tunnel type.
- */
+/** Xray-only tunnel types. Non-Xray legacy profiles are ignored on load/import. */
 enum class TunnelProtocol(val label: String, val defaultPort: Int) {
-    SSH("SSH", 22),
-    SSH_DNSTT("SSH Through DNSTT", 22),
-    OPENVPN("OpenVPN", 1194),
     VMESS("VMess", 443),
     VLESS("VLess", 443),
     TROJAN("Trojan", 443),
@@ -18,22 +12,13 @@ enum class TunnelProtocol(val label: String, val defaultPort: Int) {
     V2RAY_CUSTOM_CONFIG("V2Ray Custom Config", 443);
 
     companion object {
-        fun fromName(name: String?): TunnelProtocol {
+        /** Returns null for unknown/non-Xray protocols instead of silently converting. */
+        fun fromName(name: String?): TunnelProtocol? {
             val raw = name?.trim().orEmpty()
-            if (raw.isNotEmpty()) {
-                entries.firstOrNull {
-                    it.name.equals(raw, true) || it.label.equals(raw, true)
-                }?.let { return it }
-                when (raw.uppercase().replace(' ', '_')) {
-                    "V2RAY" -> return VMESS
-                    "V2RAY_CUSTOM" -> return V2RAY_CUSTOM_CONFIG
-                    "SLOWDNS" -> return SSH_DNSTT
-                    "SSH_THROUGH_DNSTT" -> return SSH_DNSTT
-                    "SSH_+_DNSTT" -> return SSH_DNSTT
-                    "SSL", "SSL/TLS", "SSL_/_TLS" -> return SSH
-                }
+            if (raw.isEmpty()) return null
+            return entries.firstOrNull {
+                it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
             }
-            return SSH
         }
     }
 }
@@ -53,7 +38,7 @@ enum class V2RayTransportNetwork(val label: String) {
         fun fromName(name: String?): V2RayTransportNetwork {
             val raw = name?.trim().orEmpty()
             return entries.firstOrNull {
-                it.name.equals(raw, true) || it.label.equals(raw, true)
+                it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
             } ?: when (raw.uppercase()) {
                 "WS", "WEBSOCKET" -> WEBSOCKET
                 "GRPC" -> GRPC
@@ -63,42 +48,14 @@ enum class V2RayTransportNetwork(val label: String) {
     }
 }
 
-/** Matches the original InjectMode labels (Disable, Direct, Proxy, ...). */
-enum class InjectMode(val label: String) {
-    DISABLE("Disable"),
-    DIRECT("Direct"),
-    PROXY("Proxy"),
-    DIRECT_WITH_SNI("Direct with SNI"),
-    PROXY_WITH_SNI("Proxy with SNI"),
-    DNSTT("Dnstt"),
-    CLOUDFLARE("Cloudflare");
-
-    companion object {
-        fun fromName(name: String?): InjectMode {
-            val raw = name?.trim().orEmpty()
-            entries.firstOrNull {
-                it.name.equals(raw, true) || it.label.equals(raw, true)
-            }?.let { return it }
-            return when (raw.uppercase().replace(' ', '_')) {
-                "DIRECT_SNI" -> DIRECT_WITH_SNI
-                "PROXY_SNI" -> PROXY_WITH_SNI
-                "NONE", "OFF" -> DISABLE
-                "ENABLE", "ON" -> DIRECT
-                else -> DISABLE
-            }
-        }
-    }
-}
-
-/** A single saved tunnel configuration. Serialised as one JSON object. */
+/** A saved Xray tunnel configuration, serialised as one JSON object. */
 data class TunnelProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
-    val protocol: TunnelProtocol = TunnelProtocol.SSH,
+    val protocol: TunnelProtocol = TunnelProtocol.VMESS,
     val mode: TunnelMode = TunnelMode.VPN,
     val serverAddress: String = "",
-    val serverPort: Int = 22,
-    val username: String = "",
+    val serverPort: Int = 443,
     val password: String = "",
     val uuid: String = "",
     val transportNetwork: V2RayTransportNetwork = V2RayTransportNetwork.TCP,
@@ -108,17 +65,6 @@ data class TunnelProfile(
     val wsPath: String = "/",
     val wsHeaderHost: String = "",
     val grpcServiceName: String = "",
-    val injectEnabled: Boolean = false,
-    val injectMode: InjectMode = InjectMode.DISABLE,
-    val injectSni: String = "",
-    val payload: String = "",
-    val payloadEnhanced: Boolean = false,
-    val proxyHost: String = "",
-    val proxyPort: Int = 8080,
-    val dnsttServerName: String = "",
-    val dnsttPublicKey: String = "",
-    val dnsttUdpDnsHost: String = "",
-    val dnsttUdpDnsPort: Int = 53,
     val customConfig: String = "",
     val encryptedLockedConfig: String = ""
 ) {
@@ -130,7 +76,6 @@ data class TunnelProfile(
         put("mode", mode.name)
         put("serverAddress", serverAddress)
         put("serverPort", serverPort)
-        put("username", username)
         put("password", password)
         put("uuid", uuid)
         put("transportNetwork", transportNetwork.name)
@@ -141,18 +86,6 @@ data class TunnelProfile(
         put("wsPath", wsPath)
         put("wsHeaderHost", wsHeaderHost)
         put("grpcServiceName", grpcServiceName)
-        put("injectEnabled", injectEnabled)
-        put("injectMode", injectMode.name)
-        put("injectServerNameIndication", injectSni)
-        put("injectSni", injectSni)
-        put("payload", payload)
-        put("payloadEnhanced", payloadEnhanced)
-        put("proxyHost", proxyHost)
-        put("proxyPort", proxyPort)
-        put("dnsttServerName", dnsttServerName)
-        put("dnsttPublicKey", dnsttPublicKey)
-        put("dnsttUdpDnsHost", dnsttUdpDnsHost)
-        put("dnsttUdpDnsPort", dnsttUdpDnsPort)
         put("customConfig", customConfig)
         put("v2rayCustomConfig", customConfig)
         put("encryptedLockedConfig", encryptedLockedConfig)
@@ -174,10 +107,11 @@ data class TunnelProfile(
             return ""
         }
 
-        fun fromJson(json: JSONObject): TunnelProfile {
+        /** Returns null for legacy profiles whose protocol is not one of the Xray types. */
+        fun fromJson(json: JSONObject): TunnelProfile? {
             val protocol = TunnelProtocol.fromName(
                 json.firstString("protocol", "type")
-            )
+            ) ?: return null
             val mode = TunnelMode.entries.firstOrNull {
                 it.name.equals(json.optString("mode", "VPN"), ignoreCase = true)
             } ?: TunnelMode.VPN
@@ -190,11 +124,6 @@ data class TunnelProfile(
                 TunnelProtocol.VLESS,
                 TunnelProtocol.TROJAN
             )
-            val payloadEnhanced = when {
-                json.has("payloadEnhanced") -> json.optBoolean("payloadEnhanced", false)
-                json.has("encryptedPayload") -> json.optBoolean("encryptedPayload", false)
-                else -> false
-            }
             return TunnelProfile(
                 id = json.stringOr("id").ifBlank { UUID.randomUUID().toString() },
                 name = json.stringOr("name"),
@@ -202,7 +131,6 @@ data class TunnelProfile(
                 mode = mode,
                 serverAddress = json.firstString("serverAddress", "host"),
                 serverPort = port,
-                username = json.stringOr("username"),
                 password = json.stringOr("password"),
                 uuid = json.stringOr("uuid"),
                 transportNetwork = V2RayTransportNetwork.fromName(
@@ -214,21 +142,6 @@ data class TunnelProfile(
                 wsPath = json.stringOr("wsPath", "/").ifBlank { "/" },
                 wsHeaderHost = json.firstString("wsHeaderHost", "headerHost"),
                 grpcServiceName = json.stringOr("grpcServiceName"),
-                injectEnabled = json.optBoolean("injectEnabled", false),
-                injectMode = InjectMode.fromName(json.stringOr("injectMode")),
-                injectSni = json.firstString("injectServerNameIndication", "injectSni"),
-                payload = json.stringOr("payload"),
-                payloadEnhanced = payloadEnhanced,
-                proxyHost = json.stringOr("proxyHost"),
-                proxyPort = json.optInt("proxyPort", 8080).let {
-                    if (it in 1..65535) it else 8080
-                },
-                dnsttServerName = json.firstString("dnsttServerName", "serverName"),
-                dnsttPublicKey = json.firstString("dnsttPublicKey", "publicKey"),
-                dnsttUdpDnsHost = json.firstString("dnsttUdpDnsHost", "udpDnsHost"),
-                dnsttUdpDnsPort = json.optInt("dnsttUdpDnsPort", json.optInt("udpDnsPort", 53)).let {
-                    if (it in 1..65535) it else 53
-                },
                 customConfig = json.firstString("v2rayCustomConfig", "customConfig"),
                 encryptedLockedConfig = json.stringOr("encryptedLockedConfig")
             )

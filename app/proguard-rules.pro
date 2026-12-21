@@ -1,3 +1,13 @@
-# Keep simple; the rebuild uses reflection-free Kotlin.
--keepattributes *Annotation*, InnerClasses
+# Keep manifest-instantiated components.
+-keep class com.darktunnel.hck.DarkTunnelApplication { *; }
+-keep class com.darktunnel.hck.MainActivity { *; }
+-keep class com.darktunnel.hck.vpn.TunnelVpnService { *; }
+-keep class com.darktunnel.hck.vpn.VpnNotificationReceiver { *; }
+
+# org.json is used directly for config/profile/settings JSON.
+-keep class org.json.** { *; }
+
+-keepattributes *Annotation*, InnerClasses, EnclosingMethod, Signature
+-dontwarn org.jetbrains.annotations.**
+
 -dontwarn kotlinx.**

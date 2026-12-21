@@ -77,7 +77,6 @@ fun ProfilesScreen(
     onConnectClick: (TunnelProfile) -> Unit
 ) {
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val connection by viewModel.connection.collectAsStateWithLifecycle()
 
     var showImportDialog by remember { mutableStateOf(false) }
@@ -155,10 +154,8 @@ fun ProfilesScreen(
             },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = Background),
             actions = {
-                if (settings.showEditor) {
-                    IconButton(onClick = { onAddProfile() }) {
-                        Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.action_add_profile), tint = AccentBlue)
-                    }
+                IconButton(onClick = { onAddProfile() }) {
+                    Icon(Icons.Filled.Add, contentDescription = stringResource(R.string.action_add_profile), tint = AccentBlue)
                 }
             }
         )
@@ -217,7 +214,6 @@ fun ProfilesScreen(
                         isConnected = connection.status == ConnectionStatus.CONNECTED ||
                             connection.status == ConnectionStatus.CONNECTING ||
                             connection.status == ConnectionStatus.RECONNECTING,
-                        canEdit = settings.showEditor,
                         onConnect = { onConnectClick(profile) },
                         onEdit = { onEditProfile(profile) },
                         onDelete = { pendingDelete = profile }
@@ -235,7 +231,7 @@ fun ProfilesScreen(
             text = {
                 Column {
                     Text(
-                        "Paste a JSON profile array, one profile object, or lines of host:port.",
+                        "Paste an Xray profile JSON array or one profile object.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -261,7 +257,7 @@ fun ProfilesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(160.dp),
-                        placeholder = { Text("[{\"name\":\"my server\",\"protocol\":\"SSH\",\"serverAddress\":\"example.com\",\"serverPort\":22}]", fontSize = 11.sp) },
+                        placeholder = { Text("[{\"name\":\"my vmess\",\"protocol\":\"VMESS\",\"serverAddress\":\"example.com\",\"serverPort\":443,\"uuid\":\"00000000-0000-0000-0000-000000000000\"}]", fontSize = 11.sp) },
                         isError = importError != null
                     )
                     if (importError != null) {
@@ -377,7 +373,6 @@ private fun ProfileCard(
     profile: TunnelProfile,
     isActive: Boolean,
     isConnected: Boolean,
-    canEdit: Boolean,
     onConnect: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -387,7 +382,7 @@ private fun ProfileCard(
         shape = RoundedCornerShape(14.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(enabled = canEdit) { onEdit() }
+            .clickable { onEdit() }
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
@@ -432,22 +427,12 @@ private fun ProfileCard(
                         tint = if (isConnected && isActive) AccentRed else AccentGreen
                     )
                 }
-                if (canEdit) {
-                    IconButton(onClick = onEdit) {
-                        Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.action_edit), tint = AccentBlue)
-                    }
+                IconButton(onClick = onEdit) {
+                    Icon(Icons.Filled.Edit, contentDescription = stringResource(R.string.action_edit), tint = AccentBlue)
                 }
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Filled.Delete, contentDescription = stringResource(R.string.action_delete), tint = AccentRed)
                 }
-            }
-            if (profile.username.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "user: ${profile.username}",
-                    color = TextSecondary,
-                    fontSize = 12.sp
-                )
             }
         }
     }

@@ -21,10 +21,10 @@ import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.protocol.ProtocolClient
 import com.darktunnel.hck.protocol.ProtocolClientFactory
 import com.darktunnel.hck.state.AppLog
-import com.darktunnel.hck.state.ConnectionManager
 import com.darktunnel.hck.state.ConnectionState
 import com.darktunnel.hck.state.ConnectionStatus
 import com.darktunnel.hck.state.LogLevel
+import com.darktunnel.hck.state.ProcessIpc
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -36,8 +36,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicLong
 
 private sealed class ConnectOutcome {
@@ -49,8 +47,8 @@ private sealed class ConnectOutcome {
  * Foreground VPN service.
  *
  * Flow:
- *  - A [ProtocolClient] connects to the remote server and opens its local
- *    SOCKS5 listener (real SSH is implemented; other protocols are honest stubs).
+ *  - XrayClient starts the bundled custom DeemXray arm64-v8a core and opens
+ *    its local SOCKS inbound for tun2socks/proxy mode.
  *  - In VPN mode VpnService.Builder creates a TUN device (26.26.26.1/32) and
  *    Tun2SocksBridge launches the bundled target arm64 libpdnsd.so +
  *    libtun2socks(.so/-udp.so) executables to relay TUN packets to the local
@@ -85,6 +83,9 @@ class TunnelVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    @Volatile
+    private var currentStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -109,6 +110,10 @@ class TunnelVpnService : VpnService() {
                     reportStartupError("Invalid profile data: ${t.message}")
                     return START_NOT_STICKY
                 }
+                if (profile == null) {
+                    reportStartupError("Profile is not a supported Xray protocol")
+                    return START_NOT_STICKY
+                }
                 startConnection(profile)
             }
             else -> {
@@ -121,14 +126,11 @@ class TunnelVpnService : VpnService() {
 
     private fun reportStartupError(message: String) {
         AppLog.add(LogLevel.ERROR, TAG, message)
-        ConnectionManager.update(
-            ConnectionState(status = ConnectionStatus.ERROR, message = message)
-        )
-        val settings = SettingsStore(applicationContext).load()
+        publishState(ConnectionState(status = ConnectionStatus.ERROR, message = message))
         runCatching {
             startForeground(
                 NOTIFICATION_ID,
-                buildNotification(getString(R.string.state_error), null, settings)
+                buildNotification(getString(R.string.state_error), null)
             )
         }
         stopForegroundCompat()
@@ -136,7 +138,6 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun startConnection(profile: TunnelProfile) {
-        val settings = SettingsStore(applicationContext).load()
         val gen = synchronized(stateLock) {
             val newGen = generation.incrementAndGet()
             connectionJob?.cancel()
@@ -147,12 +148,12 @@ class TunnelVpnService : VpnService() {
             closeTun()
             newGen
         }
-        if (settings.wakeLock) acquireWakeLock() else releaseWakeLock()
+        acquireWakeLock()
 
         runCatching {
             startForeground(
                 NOTIFICATION_ID,
-                buildNotification(getString(R.string.state_connecting), profile, settings)
+                buildNotification(getString(R.string.state_connecting), profile)
             )
         }
         updateState(
@@ -188,7 +189,7 @@ class TunnelVpnService : VpnService() {
                     TAG,
                     "Reconnecting profile '${profile.name.ifBlank { profile.protocol.label }}' (attempt $attempt)"
                 )
-                updateNotification(getString(R.string.state_reconnecting), profile, settings)
+                updateNotification(getString(R.string.state_reconnecting), profile)
             }
 
             when (val outcome = connectOnce(profile, settings, gen)) {
@@ -231,14 +232,10 @@ class TunnelVpnService : VpnService() {
                         TAG,
                         "Connected using profile '${profile.name.ifBlank { profile.protocol.label }}'"
                     )
-                    updateNotification(getString(R.string.state_connected), profile, settings)
-                    if (settings.showConfigMessage && settings.configConnectedMessage.isNotBlank()) {
-                        AppLog.add(LogLevel.INFO, TAG, settings.configConnectedMessage)
-                    }
+                    updateNotification(getString(R.string.state_connected), profile)
 
                     val dropReason = monitorConnection(
                         outcome.client,
-                        settings,
                         requireNativeBridge = profile.mode == TunnelMode.VPN
                     )
                     if (!currentCoroutineContext().isActive || generation.get() != gen) {
@@ -275,12 +272,6 @@ class TunnelVpnService : VpnService() {
         } else if (profile.serverAddress.isBlank()) {
             return ConnectOutcome.Failed("Server address is empty", false)
         }
-        if (profile.protocol == TunnelProtocol.OPENVPN &&
-            profile.serverPort !in 1..65535
-        ) {
-            return ConnectOutcome.Failed("OpenVPN server port is invalid", false)
-        }
-
         val client = ProtocolClientFactory.create(profile.protocol)
         if (!setActiveClientIfCurrent(gen, client)) {
             client.disconnect()
@@ -300,16 +291,10 @@ class TunnelVpnService : VpnService() {
 
         if (!ok) {
             val error = client.lastError
-                ?: "${profile.protocol.label} connection failed (protocol core unavailable in this rebuild)"
+                ?: "${profile.protocol.label} DeemXray core failed to start"
             client.disconnect()
             clearActiveClient(client)
-            val retryable = profile.protocol == TunnelProtocol.SSH ||
-                profile.protocol == TunnelProtocol.VMESS ||
-                profile.protocol == TunnelProtocol.VLESS ||
-                profile.protocol == TunnelProtocol.TROJAN ||
-                profile.protocol == TunnelProtocol.SHADOWSOCKS ||
-                profile.protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
-            return ConnectOutcome.Failed(error, retryable)
+            return ConnectOutcome.Failed(error, retryable = true)
         }
 
         if (generation.get() != gen || !currentCoroutineContext().isActive) {
@@ -334,16 +319,14 @@ class TunnelVpnService : VpnService() {
                 )
             }
             tunInterface = fd
+            val effectiveSocksPort = client.localSocksPort.takeIf { it in 1..65535 }
+                ?: settings.socks5Port
             val bridgeOk = Tun2SocksBridge.start(
                 tunFd = fd.fd,
-                socksPort = settings.socks5Port,
+                socksPort = effectiveSocksPort,
                 dnsIp = effectiveDnsPrimary(settings),
                 mtu = settings.mtu,
-                httpPort = settings.httpPort,
-                udpgwPort = settings.udpgwPort,
-                dnsttPort = settings.dnsttPort,
-                dnsSecondary = effectiveDnsSecondary(settings),
-                checkUdpConnection = settings.checkUdpConnection
+                dnsSecondary = effectiveDnsSecondary(settings)
             )
             if (!bridgeOk) {
                 AppLog.add(
@@ -368,54 +351,18 @@ class TunnelVpnService : VpnService() {
 
     private suspend fun monitorConnection(
         client: ProtocolClient,
-        settings: AppSettings,
         requireNativeBridge: Boolean
     ): String {
-        var lastPingAttempt = 0L
-        var lastPingSuccess = System.currentTimeMillis()
         while (currentCoroutineContext().isActive) {
             delay(MONITOR_INTERVAL_MS)
             if (!client.isConnected()) {
-                return "Remote transport closed"
+                return client.lastError ?: "Xray core process stopped"
             }
             if (requireNativeBridge && !Tun2SocksBridge.isRunning()) {
                 return "Native pdnsd/tun2socks process stopped"
             }
-            if (settings.httpPingEnabled) {
-                val now = System.currentTimeMillis()
-                if (now - lastPingAttempt >= settings.httpPingInterval) {
-                    lastPingAttempt = now
-                    if (pingUrl(settings.httpPingURL, settings.httpPingTimeout)) {
-                        lastPingSuccess = now
-                    } else if (now - lastPingSuccess >= settings.httpPingTimeoutReconnect) {
-                        return "HTTP ping timeout"
-                    }
-                }
-            }
         }
         return "Cancelled"
-    }
-
-    private fun pingUrl(url: String, timeoutMs: Int): Boolean {
-        if (url.isBlank()) return false
-        val connection = try {
-            URL(url).openConnection() as? HttpURLConnection
-        } catch (t: Throwable) {
-            AppLog.add(LogLevel.DEBUG, TAG, "HTTP ping URL error: ${t.message}")
-            null
-        } ?: return false
-        return try {
-            connection.connectTimeout = timeoutMs
-            connection.readTimeout = timeoutMs
-            connection.requestMethod = "GET"
-            connection.instanceFollowRedirects = true
-            connection.responseCode in 200..399
-        } catch (t: Throwable) {
-            AppLog.add(LogLevel.DEBUG, TAG, "HTTP ping failed: ${t.message}")
-            false
-        } finally {
-            runCatching { connection.disconnect() }
-        }
     }
 
     private fun effectiveDnsPrimary(settings: AppSettings): String {
@@ -460,22 +407,6 @@ class TunnelVpnService : VpnService() {
         } catch (_: Exception) {
             // Older APIs or unusual states: ignore.
         }
-        if (settings.packageNamesBypassVpnMode) {
-            settings.packageNames.forEach { pkg ->
-                val name = pkg.trim()
-                if (name.isNotEmpty() && name != packageName) {
-                    runCatching { builder.addDisallowedApplication(name) }
-                        .onFailure {
-                            AppLog.add(
-                                LogLevel.WARN,
-                                TAG,
-                                "Could not bypass package '$name': ${it.message}"
-                            )
-                        }
-                }
-            }
-        }
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
@@ -557,10 +488,10 @@ class TunnelVpnService : VpnService() {
             connectionJob?.cancel()
             connectionJob = null
         }
-        ConnectionManager.update(ConnectionState(status = ConnectionStatus.DISCONNECTING))
+        publishState(ConnectionState(status = ConnectionStatus.DISCONNECTING))
         cleanupConnection()
         releaseWakeLock()
-        ConnectionManager.update(ConnectionState(status = ConnectionStatus.DISCONNECTED))
+        publishState(ConnectionState(status = ConnectionStatus.DISCONNECTED))
         stopForegroundCompat()
         stopSelf()
     }
@@ -605,7 +536,7 @@ class TunnelVpnService : VpnService() {
     ): Boolean {
         val isCurrent = synchronized(stateLock) { generation.get() == gen }
         if (!isCurrent) return false
-        ConnectionManager.update(
+        publishState(
             ConnectionState(
                 status = status,
                 profileId = profileId,
@@ -614,6 +545,11 @@ class TunnelVpnService : VpnService() {
             )
         )
         return true
+    }
+
+    private fun publishState(state: ConnectionState) {
+        currentStatus = state.status
+        ProcessIpc.publishState(applicationContext, state)
     }
 
     private fun closeTun() {
@@ -659,9 +595,8 @@ class TunnelVpnService : VpnService() {
         cleanupConnection()
         releaseWakeLock()
         scope.cancel()
-        val current = ConnectionManager.state.value.status
-        if (current != ConnectionStatus.DISCONNECTED && current != ConnectionStatus.ERROR) {
-            ConnectionManager.update(ConnectionState(status = ConnectionStatus.DISCONNECTED))
+        if (currentStatus != ConnectionStatus.DISCONNECTED && currentStatus != ConnectionStatus.ERROR) {
+            publishState(ConnectionState(status = ConnectionStatus.DISCONNECTED))
         }
         super.onDestroy()
     }
@@ -694,8 +629,7 @@ class TunnelVpnService : VpnService() {
 
     private fun buildNotification(
         statusText: String,
-        profile: TunnelProfile?,
-        settings: AppSettings
+        profile: TunnelProfile?
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -718,12 +652,8 @@ class TunnelVpnService : VpnService() {
         )
 
         val profileName = profile?.name?.trim().orEmpty()
-        val title = if (settings.preferConfigNameInNotification && profileName.isNotEmpty()) {
-            profileName
-        } else {
-            getString(R.string.vpn_notification_title)
-        }
-        val content = if (!settings.preferConfigNameInNotification && profileName.isNotEmpty()) {
+        val title = getString(R.string.vpn_notification_title)
+        val content = if (profileName.isNotEmpty()) {
             "$statusText · $profileName"
         } else {
             statusText
@@ -745,10 +675,9 @@ class TunnelVpnService : VpnService() {
 
     private fun updateNotification(
         statusText: String,
-        profile: TunnelProfile?,
-        settings: AppSettings
+        profile: TunnelProfile?
     ) {
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        manager.notify(NOTIFICATION_ID, buildNotification(statusText, profile, settings))
+        manager.notify(NOTIFICATION_ID, buildNotification(statusText, profile))
     }
 }

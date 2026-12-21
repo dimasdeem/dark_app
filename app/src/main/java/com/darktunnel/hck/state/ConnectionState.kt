@@ -1,5 +1,7 @@
 package com.darktunnel.hck.state
 
+import android.content.Context
+import com.darktunnel.hck.DarkTunnelApplication
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.util.concurrent.atomic.AtomicLong
@@ -41,8 +43,8 @@ data class LogEntry(
 )
 
 /**
- * In-memory ring buffer of log lines shown on the Logs screen.
- * TODO: persist logs to a file if the original did so (unknown).
+ * Ring buffer of log lines shown on Logs/Home, shared across UI and :native
+ * processes through ProcessIpc (file + explicit in-app broadcast).
  */
 object AppLog {
     private const val MAX_ENTRIES = 500
@@ -50,22 +52,46 @@ object AppLog {
     private val _entries = MutableStateFlow<List<LogEntry>>(emptyList())
     val entries: StateFlow<List<LogEntry>> = _entries
 
-    @Volatile
-    var debugEnabled: Boolean = false
-
+    @Synchronized
     fun add(level: LogLevel, tag: String, message: String) {
-        if (level == LogLevel.DEBUG && !debugEnabled) return
         val entry = LogEntry(
-            id = seq.incrementAndGet(),
+            id = nextId(),
             timeMillis = System.currentTimeMillis(),
             level = level,
             tag = tag,
             message = message
         )
         _entries.value = (listOf(entry) + _entries.value).take(MAX_ENTRIES)
+        val ctx = DarkTunnelApplication.appContext
+        if (ctx != null) {
+            ProcessIpc.appendLog(ctx, entry)
+            ProcessIpc.broadcastLog(ctx, entry)
+        }
     }
 
+    /** Adds a log received from the other process without re-broadcasting it. */
+    @Synchronized
+    fun addFromIpc(entry: LogEntry) {
+        if (_entries.value.any { it.id == entry.id }) return
+        _entries.value = (listOf(entry) + _entries.value).take(MAX_ENTRIES)
+    }
+
+    @Synchronized
+    fun loadFromStorage(context: Context) {
+        val persisted = ProcessIpc.readLogs(context, MAX_ENTRIES).reversed()
+        _entries.value = persisted
+    }
+
+    @Synchronized
     fun clear() {
         _entries.value = emptyList()
+        DarkTunnelApplication.appContext?.let { ProcessIpc.clearLogFile(it) }
+    }
+
+    private fun nextId(): Long {
+        val pidPart = (android.os.Process.myPid().toLong() and 0x3FFL) shl 40
+        val timePart = (System.currentTimeMillis() and 0xFFFFFFL) shl 12
+        val seqPart = seq.incrementAndGet() and 0xFFFL
+        return pidPart or timePart or seqPart
     }
 }

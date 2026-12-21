@@ -26,8 +26,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
-            // Replace with your own signing config before publishing.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // No release keystore exists for this repo; sign release with the
+            // debug key so GitHub Actions APKs are installable for testing.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -84,10 +87,6 @@ dependencies {
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("org.json:json:20240303")
-
-    // SSH transport for the real SshClient (clean-room core; not an original
-    // binary/library dependency). Password auth + direct-tcpip is used.
-    implementation("com.github.mwiede:jsch:0.2.18")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
