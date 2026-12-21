@@ -36,6 +36,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
 
 private sealed class ConnectOutcome {
@@ -82,6 +85,11 @@ class TunnelVpnService : VpnService() {
     private var activeClient: ProtocolClient? = null
     private var tunInterface: ParcelFileDescriptor? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var probeJob: Job? = null
+
+    @Volatile
+    private var probeSocket: DatagramSocket? = null
 
     @Volatile
     private var currentStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED
@@ -142,6 +150,7 @@ class TunnelVpnService : VpnService() {
             val newGen = generation.incrementAndGet()
             connectionJob?.cancel()
             connectionJob = null
+            stopProbe()
             activeClient?.disconnect()
             activeClient = null
             Tun2SocksBridge.stop()
@@ -233,6 +242,10 @@ class TunnelVpnService : VpnService() {
                         "Connected using profile '${profile.name.ifBlank { profile.protocol.label }}'"
                     )
                     updateNotification(getString(R.string.state_connected), profile)
+                    if (profile.mode == TunnelMode.VPN) {
+                        stopProbe()
+                        probeJob = scope.launch { probeDnsThroughTunnel(gen) }
+                    }
 
                     val dropReason = monitorConnection(
                         outcome.client,
@@ -471,6 +484,110 @@ class TunnelVpnService : VpnService() {
         return "${(v shr 24) and 0xFFL}.${(v shr 16) and 0xFFL}.${(v shr 8) and 0xFFL}.${v and 0xFFL}"
     }
 
+    private fun stopProbe() {
+        probeJob?.cancel()
+        probeJob = null
+        val socket = probeSocket
+        probeSocket = null
+        runCatching { socket?.close() }
+    }
+
+    private suspend fun probeDnsThroughTunnel(gen: Long) {
+        if (generation.get() != gen || !currentCoroutineContext().isActive) return
+        val startedAt = System.currentTimeMillis()
+        val socket = try {
+            DatagramSocket()
+        } catch (t: Throwable) {
+            if (generation.get() == gen && currentCoroutineContext().isActive) {
+                AppLog.add(
+                    LogLevel.WARN,
+                    TAG,
+                    "DNS probe via tunnel failed: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+            return
+        }
+        probeSocket = socket
+        try {
+            socket.soTimeout = 1000
+            val id = (startedAt and 0xFFFF).toInt()
+            val label = "probe" + (startedAt % 100000000L)
+            val query = buildDnsQuery(id, "$label.example.com")
+            val target = InetAddress.getByName("127.0.0.1")
+            if (generation.get() != gen || !currentCoroutineContext().isActive) return
+            socket.send(DatagramPacket(query, query.size, target, 3053))
+            val buffer = ByteArray(2048)
+            val deadline = startedAt + 20_000
+            while (System.currentTimeMillis() < deadline) {
+                if (generation.get() != gen || !currentCoroutineContext().isActive) return
+                val response = DatagramPacket(buffer, buffer.size)
+                try {
+                    socket.receive(response)
+                } catch (_: java.net.SocketTimeoutException) {
+                    continue
+                }
+                if (generation.get() != gen) return
+                if (response.length < 8) {
+                    AppLog.add(LogLevel.WARN, TAG, "DNS probe via tunnel: short response")
+                    return
+                }
+                val data = response.data
+                val responseId = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
+                val rcode = data[3].toInt() and 0x0F
+                val answers = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
+                val elapsed = System.currentTimeMillis() - startedAt
+                if (responseId == id) {
+                    AppLog.add(
+                        LogLevel.INFO,
+                        TAG,
+                        "DNS probe via tunnel OK (${elapsed}ms, rcode=$rcode, answers=$answers)"
+                    )
+                } else {
+                    AppLog.add(LogLevel.WARN, TAG, "DNS probe via tunnel: mismatched response id")
+                }
+                return
+            }
+            if (generation.get() == gen) {
+                AppLog.add(
+                    LogLevel.WARN,
+                    TAG,
+                    "DNS probe via tunnel failed after ${System.currentTimeMillis() - startedAt}ms: timeout"
+                )
+            }
+        } catch (t: Throwable) {
+            if (generation.get() != gen || !currentCoroutineContext().isActive) return
+            val elapsed = System.currentTimeMillis() - startedAt
+            AppLog.add(
+                LogLevel.WARN,
+                TAG,
+                "DNS probe via tunnel failed after ${elapsed}ms: " +
+                    (t.message ?: t.javaClass.simpleName)
+            )
+        } finally {
+            if (probeSocket === socket) probeSocket = null
+            runCatching { socket.close() }
+        }
+    }
+
+    private fun buildDnsQuery(id: Int, name: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write((id shr 8) and 0xFF)
+        out.write(id and 0xFF)
+        out.write(0x01)
+        out.write(0x00)
+        out.write(0x00); out.write(0x01)
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        out.write(0x00); out.write(0x00)
+        name.split(".").forEach { part ->
+            out.write(part.length)
+            out.write(part.toByteArray(Charsets.US_ASCII))
+        }
+        out.write(0x00)
+        out.write(0x00); out.write(0x01)
+        out.write(0x00); out.write(0x01)
+        return out.toByteArray()
+    }
     private fun fail(profile: TunnelProfile, message: String, gen: Long) {
         val isCurrent = synchronized(stateLock) { generation.get() == gen }
         if (!isCurrent) return
@@ -503,6 +620,7 @@ class TunnelVpnService : VpnService() {
     }
 
     private fun cleanupConnection() {
+        stopProbe()
         val client = synchronized(stateLock) {
             val current = activeClient
             activeClient = null

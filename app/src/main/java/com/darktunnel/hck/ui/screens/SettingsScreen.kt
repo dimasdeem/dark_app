@@ -1,8 +1,5 @@
 package com.darktunnel.hck.ui.screens
 
-import android.content.Intent
-import android.net.Uri
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -31,17 +28,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.darktunnel.hck.BuildConfig
 import com.darktunnel.hck.R
 import com.darktunnel.hck.ui.TunnelViewModel
-import com.darktunnel.hck.ui.theme.AccentBlue
 import com.darktunnel.hck.ui.theme.AccentGreen
 import com.darktunnel.hck.ui.theme.Background
 import com.darktunnel.hck.ui.theme.TextPrimary
@@ -51,7 +45,6 @@ import com.darktunnel.hck.ui.theme.TextSecondary
 @Composable
 fun SettingsScreen(viewModel: TunnelViewModel) {
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val context = LocalContext.current
     var autoConnect by remember(settings) { mutableStateOf(settings.autoConnect) }
     var alwaysReconnect by remember(settings) { mutableStateOf(settings.alwaysReconnect) }
     var socks5Port by remember(settings) { mutableStateOf(settings.socks5Port.toString()) }
@@ -205,54 +198,6 @@ fun SettingsScreen(viewModel: TunnelViewModel) {
             if (saved) {
                 Text(text = "Settings saved", color = AccentGreen, fontSize = 12.sp)
             }
-
-            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-            SectionTitle("Community")
-
-            Text(
-                text = "Telegram Channel",
-                color = AccentBlue,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/darktunnel_app"))
-                            )
-                        }
-                    }
-                    .padding(vertical = 6.dp)
-            )
-            Text(
-                text = "Telegram Group",
-                color = AccentBlue,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable {
-                        runCatching {
-                            context.startActivity(
-                                Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/darktunnel_app_group"))
-                            )
-                        }
-                    }
-                    .padding(vertical = 6.dp)
-            )
-
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = "DarkTunnel ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
-            Text(
-                text = "arm64-v8a custom DeemXray core; Xray-only profiles. Runtime unproven until device test.",
-                color = TextSecondary,
-                fontSize = 11.sp
-            )
         }
     }
 }

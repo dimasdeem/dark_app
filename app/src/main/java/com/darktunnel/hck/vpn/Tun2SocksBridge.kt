@@ -59,6 +59,9 @@ private class NativeProcessDriver : Tun2SocksDriver {
     @Volatile
     private var tun2socksLibName = ""
 
+    @Volatile
+    private var dnsForwarder: DnsTcpForwarder? = null
+
     fun attach(context: Context) {
         appContext = context.applicationContext
     }
@@ -132,15 +135,27 @@ private class NativeProcessDriver : Tun2SocksDriver {
             return false
         }
 
+        val forwarder = DnsTcpForwarder(
+            socksPort = config.socks5Port,
+            upstreamIps = listOf(dnsPrimary, dnsSecondary).distinct()
+        )
+        if (!forwarder.start()) {
+            AppLog.add(LogLevel.ERROR, TAG, "DNS forwarder failed to start")
+            stopLocked()
+            return false
+        }
+        dnsForwarder = forwarder
+
         try {
             val confFile = File(filesDir, "pdnsd.conf")
-            confFile.writeText(buildPdnsdConfig(filesDir, dnsPrimary, dnsSecondary), Charsets.UTF_8)
+            confFile.writeText(buildPdnsdConfig(filesDir, forwarder.port), Charsets.UTF_8)
             val cacheFile = File(filesDir, "pdnsd.cache")
             if (!cacheFile.exists() && !cacheFile.createNewFile()) {
                 AppLog.add(LogLevel.WARN, TAG, "Could not pre-create pdnsd.cache")
             }
         } catch (t: Throwable) {
             AppLog.add(LogLevel.ERROR, TAG, "Failed to write pdnsd config: ${t.message}")
+            stopLocked()
             return false
         }
         File(filesDir, "pdnsd.pid").delete()
@@ -164,7 +179,12 @@ private class NativeProcessDriver : Tun2SocksDriver {
             return false
         }
         pdnsdPid = startedPdnsdPid
-        AppLog.add(LogLevel.INFO, TAG, "pdnsd started (pid=$pdnsdPid, bind 0.0.0.0:3053)")
+        AppLog.add(
+            LogLevel.INFO,
+            TAG,
+            "pdnsd started (pid=$pdnsdPid, bind 0.0.0.0:3053, upstream via SOCKS5 " +
+                "127.0.0.1:${config.socks5Port} -> $dnsPrimary,$dnsSecondary:53)"
+        )
 
         val pidFile = File(filesDir, "tun2socks.pid").absolutePath
         val sockFile = File(filesDir, "tun2socks.sock").absolutePath
@@ -213,6 +233,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
     }
 
     private fun stopLocked() {
+        val forwarder = dnsForwarder
+        dnsForwarder = null
         val filesDir = appContext?.filesDir
         val tunPid = if (tun2socksPid > 0) {
             tun2socksPid
@@ -236,6 +258,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
             File(dir, "pdnsd.pid").delete()
             File(dir, "tun2socks.sock").delete()
         }
+        forwarder?.stop()
     }
 
     private fun launchDaemonProcess(command: List<String>, workDir: File, tag: String): Boolean {
@@ -445,7 +468,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
         }
     }
 
-    private fun buildPdnsdConfig(filesDir: File, dnsPrimary: String, dnsSecondary: String): String {
+    private fun buildPdnsdConfig(filesDir: File, forwarderPort: Int): String {
         val dir = filesDir.absolutePath
         return """
             global {
@@ -456,7 +479,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
                 query_method = tcp_only;
                 min_ttl = 15m;
                 max_ttl = 1w;
-                timeout = 10;
+                timeout = 20;
                 daemon = on;
                 pid_file = $dir/pdnsd.pid;
                 debug = off;
@@ -464,8 +487,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
             }
             server {
                 label = upstream;
-                ip = $dnsPrimary,$dnsSecondary;
-                port = 53;
+                ip = 127.0.0.1;
+                port = $forwarderPort;
                 uptest = none;
             }
             rr {
