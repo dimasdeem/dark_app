@@ -38,7 +38,7 @@ class TunnelViewModel(private val appRef: Application) : AndroidViewModel(appRef
             if (intent == null || ProcessIpc.isFromCurrentProcess(intent)) return
             when (intent.action) {
                 ProcessIpc.ACTION_CONNECTION_STATE -> {
-                    ProcessIpc.stateFromIntent(intent)?.let { ConnectionManager.update(it) }
+                    refreshConnectionState()
                 }
                 ProcessIpc.ACTION_LOG_ENTRY -> {
                     ProcessIpc.logEntryFromIntent(intent)?.let { AppLog.addFromIpc(it) }
@@ -70,8 +70,12 @@ class TunnelViewModel(private val appRef: Application) : AndroidViewModel(appRef
 
     /** Re-read persistent IPC state/logs, e.g. when the Activity resumes. */
     fun refreshFromStorage() {
-        ConnectionManager.update(ProcessIpc.readState(appRef))
+        refreshConnectionState()
         AppLog.loadFromStorage(appRef)
+    }
+
+    fun refreshConnectionState() {
+        ConnectionManager.update(ProcessIpc.readState(appRef))
     }
 
     fun upsertProfile(profile: TunnelProfile) {

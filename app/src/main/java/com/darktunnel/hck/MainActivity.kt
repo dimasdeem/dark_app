@@ -14,8 +14,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.state.AppLog
@@ -26,6 +28,7 @@ import com.darktunnel.hck.ui.navigation.AppNavHost
 import com.darktunnel.hck.ui.theme.TunnelKitTheme
 import com.darktunnel.hck.vpn.TunnelVpnService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -82,6 +85,15 @@ class MainActivity : ComponentActivity() {
 
         if (savedInstanceState == null) {
             window.decorView.post { maybeAutoConnect() }
+        }
+
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    viewModel.refreshConnectionState()
+                    delay(1500L)
+                }
+            }
         }
     }
 

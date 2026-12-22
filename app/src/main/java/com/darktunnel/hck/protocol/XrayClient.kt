@@ -39,7 +39,8 @@ class XrayClient(
 
     private data class PreparedConfig(
         val json: String,
-        val socksPort: Int
+        val socksPort: Int,
+        val env: Map<String, String> = emptyMap()
     )
 
     private class OutputCapture {
@@ -148,8 +149,16 @@ class XrayClient(
                 // DeemXray: executable path only, no arguments; JSON config goes to stdin.
                 val builder = ProcessBuilder(xrayBin.absolutePath)
                 builder.directory(filesDir)
+                builder.environment().putAll(prepared.env)
                 builder.environment()["XRAY_LOCATION_ASSET"] = filesDir.absolutePath
                 builder.redirectErrorStream(true)
+                if (prepared.env.isNotEmpty()) {
+                    AppLog.add(
+                        LogLevel.INFO,
+                        protocol.name,
+                        "DNSTT env: " + prepared.env.entries.joinToString(" ") { "${it.key}=${it.value}" }
+                    )
+                }
                 val started = builder.start()
                 proc = started
                 val capture = OutputCapture()
@@ -544,7 +553,7 @@ class XrayClient(
                 "Custom config loaded; using existing SOCKS inbound 127.0.0.1:$port"
             )
             // Raw JSON is used as-is when a usable SOCKS inbound already exists.
-            return PreparedConfig(raw, port)
+            return PreparedConfig(raw, port, extractDnsttEnv(parsed))
         }
         if (hasAnySocksInbound(inbounds)) {
             throw IllegalArgumentException(
@@ -561,7 +570,64 @@ class XrayClient(
             protocol.name,
             "Custom config loaded; added SOCKS inbound 127.0.0.1:${settings.socks5Port}"
         )
-        return PreparedConfig(parsed.toString(), settings.socks5Port)
+        return PreparedConfig(parsed.toString(), settings.socks5Port, extractDnsttEnv(parsed))
+    }
+
+    private fun extractDnsttEnv(config: JSONObject): Map<String, String> {
+        val outbounds = config.optJSONArray("outbounds") ?: return emptyMap()
+        var dnsttOutbound: JSONObject? = null
+        for (i in 0 until outbounds.length()) {
+            val outbound = outbounds.optJSONObject(i) ?: continue
+            val streamSettings = outbound.optJSONObject("streamSettings") ?: continue
+            if (streamSettings.optString("network", "").equals("dnstt", ignoreCase = true)) {
+                dnsttOutbound = outbound
+                break
+            }
+        }
+        val outbound = dnsttOutbound ?: return emptyMap()
+        val streamSettings = outbound.optJSONObject("streamSettings")
+        val settings = streamSettings?.optJSONObject("dnsttSettings")
+            ?: outbound.optJSONObject("dnsttSettings")
+            ?: outbound.optJSONObject("settings")?.optJSONObject("dnsttSettings")
+            ?: config.optJSONObject("dnsttSettings")
+            ?: JSONObject()
+        val env = linkedMapOf<String, String>()
+        env["SLOWDNS_KCP_WINDOW"] = (rangedInt(settings, "kcpWindow", 128, 512) ?: 512).toString()
+        putEnvInt(env, settings, "maxSessions", "SLOWDNS_MAX_SESSIONS", 1, 8)
+        putEnvInt(env, settings, "smuxReceiveBuffer", "SLOWDNS_SMUX_RECEIVE_BUFFER", 65536, 8388608)
+        putEnvInt(env, settings, "smuxStreamBuffer", "SLOWDNS_SMUX_STREAM_BUFFER", 32768, 4194304)
+        putEnvInt(env, settings, "smuxFrameSize", "SLOWDNS_SMUX_FRAME_SIZE", 1024, 32768)
+        putEnvInt(env, settings, "udpBuffer", "SLOWDNS_UDP_BUFFER", 65536, 16777216)
+        putEnvInt(env, settings, "pollInitMs", "SLOWDNS_POLL_INIT_MS", 1, 1000)
+        putEnvInt(env, settings, "pollMaxMs", "SLOWDNS_POLL_MAX_MS", 1, 5000)
+        putEnvInt(env, settings, "pollLimit", "SLOWDNS_POLL_LIMIT", 1, 1024)
+        return env
+    }
+
+    private fun putEnvInt(
+        env: MutableMap<String, String>,
+        settings: JSONObject,
+        key: String,
+        envName: String,
+        min: Int,
+        max: Int
+    ) {
+        rangedInt(settings, key, min, max)?.let { env[envName] = it.toString() }
+    }
+
+    private fun rangedInt(settings: JSONObject, key: String, min: Int, max: Int): Int? {
+        if (!settings.has(key) || settings.isNull(key)) return null
+        val raw = settings.opt(key) ?: return null
+        val value: Double? = when (raw) {
+            is Number -> raw.toDouble()
+            is String -> raw.trim().toDoubleOrNull()
+            else -> null
+        }
+        if (value == null || !value.isFinite()) return null
+        val longValue = value.toLong()
+        if (value != longValue.toDouble()) return null
+        if (longValue < min.toLong() || longValue > max.toLong()) return null
+        return longValue.toInt()
     }
 
     private fun hasAnySocksInbound(inbounds: JSONArray?): Boolean {

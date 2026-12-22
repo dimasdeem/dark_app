@@ -1,5 +1,6 @@
 package com.darktunnel.hck.state
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import org.json.JSONObject
@@ -27,20 +28,25 @@ object ProcessIpc {
     private const val EXTRA_LOG_MESSAGE = "log_message"
     private const val EXTRA_SOURCE_PID = "source_pid"
     private const val STATE_FILE = "connection_state.json"
+    private const val OWNER_PID_KEY = "ownerPid"
     private const val LOG_FILE = "logs.jsonl"
 
     fun publishState(context: Context, state: ConnectionState) {
         val app = context.applicationContext
+        val ownerPid = android.os.Process.myPid()
+        val payload = state.toJson().apply {
+            put(OWNER_PID_KEY, ownerPid)
+        }.toString()
         runCatching {
             val file = File(app.filesDir, STATE_FILE)
             file.parentFile?.mkdirs()
             val tmp = File(
                 app.filesDir,
-                "$STATE_FILE.tmp.${android.os.Process.myPid()}"
+                "$STATE_FILE.tmp.$ownerPid"
             )
-            tmp.writeText(state.toJson().toString(), Charsets.UTF_8)
+            tmp.writeText(payload, Charsets.UTF_8)
             if (!tmp.renameTo(file)) {
-                file.writeText(state.toJson().toString(), Charsets.UTF_8)
+                file.writeText(payload, Charsets.UTF_8)
                 tmp.delete()
             }
         }
@@ -59,26 +65,38 @@ object ProcessIpc {
 
     fun readState(context: Context): ConnectionState {
         return runCatching {
-            val file = File(context.applicationContext.filesDir, STATE_FILE)
+            val app = context.applicationContext
+            val file = File(app.filesDir, STATE_FILE)
             if (!file.exists()) return@runCatching ConnectionState()
-            stateFromJson(JSONObject(file.readText(Charsets.UTF_8)))
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val state = stateFromJson(json)
+            val ownerPid = json.optInt(OWNER_PID_KEY, -1)
+            if (state.status != ConnectionStatus.DISCONNECTED &&
+                !isOwnerProcessAlive(app, ownerPid)
+            ) {
+                return@runCatching ConnectionState()
+            }
+            state
         }.getOrDefault(ConnectionState())
+    }
+
+    private fun isOwnerProcessAlive(context: Context, pid: Int): Boolean {
+        if (pid <= 0) return false
+        val expected = context.packageName + ":native"
+        val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val processes = runCatching { manager?.runningAppProcesses }.getOrNull()
+        if (processes != null && processes.isNotEmpty()) {
+            return processes.any { it.pid == pid && it.processName == expected }
+        }
+        if (!File("/proc/$pid").exists()) return false
+        val cmdline = runCatching {
+            File("/proc/$pid/cmdline").readText().replace('\u0000', ' ')
+        }.getOrNull() ?: return true
+        return cmdline.contains(expected)
     }
 
     fun isFromCurrentProcess(intent: Intent): Boolean =
         intent.getIntExtra(EXTRA_SOURCE_PID, -1) == android.os.Process.myPid()
-
-    fun stateFromIntent(intent: Intent): ConnectionState? {
-        val statusName = intent.getStringExtra(EXTRA_STATUS) ?: return null
-        val status = runCatching { ConnectionStatus.valueOf(statusName) }.getOrNull()
-            ?: return null
-        return ConnectionState(
-            status = status,
-            profileId = intent.getStringExtra(EXTRA_PROFILE_ID),
-            message = intent.getStringExtra(EXTRA_MESSAGE) ?: "",
-            connectedAt = intent.getLongExtra(EXTRA_CONNECTED_AT, 0L)
-        )
-    }
 
     private fun ConnectionState.toJson(): JSONObject = JSONObject().apply {
         put("status", status.name)
