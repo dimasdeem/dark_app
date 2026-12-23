@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darktunnel.hck.R
 import com.darktunnel.hck.model.DNSTT_RECORD_TYPES
+import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelMode
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
@@ -93,6 +94,9 @@ fun ProfileEditorScreen(
     var dnsttPubkey by remember(existing) { mutableStateOf(existing?.dnsttPubkey ?: "") }
     var dnsttRecordType by remember(existing) {
         mutableStateOf(existing?.dnsttRecordType ?: "TXT")
+    }
+    var dnsttEngine2 by remember(existing) {
+        mutableStateOf(existing?.dnsttEngine2 ?: false)
     }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -212,12 +216,18 @@ fun ProfileEditorScreen(
                     ) { sshPassword = it }
                     EditorTextField("NS Domain", dnsttDomain) { dnsttDomain = it }
                     EditorTextField(
-                        "DNS Resolver (8.8.8.8, https:// DoH, tls:// DoT)",
+                        "DNS Resolver (8.8.8.8, 1.1.1.1,8.8.8.8, https:// DoH, tls:// DoT, tcp:// TCP)",
                         dnsttResolver
                     ) {
                         dnsttResolver = it
                     }
                     EditorTextField("DNSTT Pubkey (64 hex)", dnsttPubkey) { dnsttPubkey = it }
+                    EditorTextField(
+                        "Custom Type (AUTO, TXT, AAAA, 1FT5, TYPE28, 28)",
+                        dnsttRecordType
+                    ) {
+                        dnsttRecordType = it
+                    }
                     FieldLabel("Record Type")
                     DNSTT_RECORD_TYPES.chunked(4).forEach { rowItems ->
                         Row(
@@ -226,7 +236,8 @@ fun ProfileEditorScreen(
                         ) {
                             rowItems.forEach { type ->
                                 FilterChip(
-                                    selected = dnsttRecordType == type,
+                                    selected = dnsttRecordType.trim()
+                                        .equals(type, ignoreCase = true),
                                     onClick = { dnsttRecordType = type },
                                     label = { Text(type, fontSize = 12.sp) },
                                     colors = FilterChipDefaults.filterChipColors(
@@ -238,11 +249,19 @@ fun ProfileEditorScreen(
                             }
                         }
                     }
+                    RowLabeledSwitch(
+                        "Engine 2 / XQ (-e2, UDP resolver only)",
+                        dnsttEngine2
+                    ) { dnsttEngine2 = it }
                     Text(
-                        "Classic SlowDNS: SSH login goes through the DNSTT tunnel " +
+                        "SlowDNS: SSH login goes through the DNSTT tunnel " +
                             "to the SSH server the DNSTT server forwards to, so SSH " +
                             "Host/Port above are the account details from your " +
-                            "provider. The DNS resolver must reach the NS domain.",
+                            "provider. The DNS resolver must reach the NS domain. " +
+                            "Custom Type accepts AUTO, any qtype name, a 1F label " +
+                            "(1FT5, 1FT12, 1F), TYPE28, or a number 1-65535. " +
+                            "Engine 2 needs a UDP resolver and an explicit type " +
+                            "(not AUTO); leave it off for classic KCP servers.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -317,7 +336,8 @@ fun ProfileEditorScreen(
                         dnsttDomain = dnsttDomain,
                         dnsttResolver = dnsttResolver,
                         dnsttPubkey = dnsttPubkey,
-                        dnsttRecordType = dnsttRecordType
+                        dnsttRecordType = dnsttRecordType,
+                        dnsttEngine2 = dnsttEngine2
                     )
                     if (validationError != null) {
                         error = validationError
@@ -345,7 +365,9 @@ fun ProfileEditorScreen(
                             dnsttDomain = dnsttDomain.trim().trimEnd('.'),
                             dnsttResolver = dnsttResolver.trim(),
                             dnsttPubkey = dnsttPubkey.trim().lowercase(),
-                            dnsttRecordType = dnsttRecordType,
+                            dnsttRecordType = normalizeDnsttRecordType(dnsttRecordType)
+                                ?: dnsttRecordType.trim().uppercase(),
+                            dnsttEngine2 = dnsttEngine2,
                             customConfig = if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
                                 customConfig.trim()
                             } else {
@@ -374,6 +396,32 @@ fun ProfileEditorScreen(
     }
 }
 
+private fun resolverPortError(authority: String): String? {
+    val port = when {
+        authority.startsWith("[") -> {
+            val close = authority.indexOf(']')
+            if (close <= 1) return "DNS Resolver is invalid"
+            val rest = authority.substring(close + 1)
+            if (rest.isEmpty()) null
+            else if (rest.startsWith(":")) rest.substring(1).toIntOrNull()
+                ?: return "DNS Resolver port is invalid"
+            else return "DNS Resolver is invalid"
+        }
+        authority.count { it == ':' } == 1 -> {
+            if (authority.substringBefore(':').isEmpty()) {
+                return "DNS Resolver is invalid"
+            }
+            authority.substringAfter(':').toIntOrNull()
+                ?: return "DNS Resolver port is invalid"
+        }
+        else -> null
+    }
+    if (port != null && port !in 1..65535) {
+        return "DNS Resolver port must be between 1 and 65535"
+    }
+    return null
+}
+
 private fun validateInput(
     protocol: TunnelProtocol,
     name: String,
@@ -389,7 +437,8 @@ private fun validateInput(
     dnsttDomain: String,
     dnsttResolver: String,
     dnsttPubkey: String,
-    dnsttRecordType: String
+    dnsttRecordType: String,
+    dnsttEngine2: Boolean
 ): String? {
     if (name.isBlank()) return "Config Name is required"
     if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
@@ -425,47 +474,58 @@ private fun validateInput(
         }
         val resolver = dnsttResolver.trim()
         if (resolver.isEmpty()) return "DNS Resolver is required"
-        if (resolver.any { it.isWhitespace() }) {
-            return "DNS Resolver must not contain spaces"
-        }
         val lowerResolver = resolver.lowercase()
-        val resolverAuthority = when {
-            lowerResolver.startsWith("https://") ->
-                resolver.substring(8).substringBefore('/').substringBefore(':')
-            lowerResolver.startsWith("tls://") -> resolver.substring(6)
-            lowerResolver.startsWith("udp://") -> resolver.substring(6)
+        val resolverKind = when {
+            lowerResolver.startsWith("https://") -> "doh"
+            lowerResolver.startsWith("tls://") -> "dot"
+            lowerResolver.startsWith("tcp://") -> "tcp"
+            lowerResolver.startsWith("udp://") -> "udp"
             lowerResolver.contains("://") ->
-                return "DNS Resolver must be an IP/host, https:// (DoH) or tls:// (DoT)"
-            else -> resolver
+                return "DNS Resolver must be an IP/host, https:// (DoH), " +
+                    "tls:// (DoT), tcp:// (TCP) or udp:// (UDP)"
+            else -> "udp"
         }
-        if (resolverAuthority.isEmpty()) return "DNS Resolver is invalid"
-        if (!lowerResolver.startsWith("https://")) {
-            if (resolverAuthority.contains('/')) return "DNS Resolver is invalid"
-            val resolverPort = when {
-                resolverAuthority.startsWith("[") -> {
-                    val close = resolverAuthority.indexOf(']')
-                    if (close <= 1) return "DNS Resolver is invalid"
-                    val rest = resolverAuthority.substring(close + 1)
-                    if (rest.isEmpty()) null
-                    else if (rest.startsWith(":")) rest.substring(1).toIntOrNull()
-                        ?: return "DNS Resolver port is invalid"
-                    else return "DNS Resolver is invalid"
-                }
-                resolverAuthority.count { it == ':' } == 1 -> {
-                    if (resolverAuthority.substringBefore(':').isEmpty()) {
-                        return "DNS Resolver is invalid"
-                    }
-                    resolverAuthority.substringAfter(':').toIntOrNull()
-                        ?: return "DNS Resolver port is invalid"
-                }
-                else -> null
+        if (resolverKind == "udp") {
+            val udpValue = if (lowerResolver.startsWith("udp://")) {
+                resolver.substring(6)
+            } else {
+                resolver
             }
-            if (resolverPort != null && resolverPort !in 1..65535) {
-                return "DNS Resolver port must be between 1 and 65535"
+            val parts = udpValue.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (parts.isEmpty()) return "DNS Resolver is invalid"
+            for (part in parts) {
+                if (part.any { it.isWhitespace() } || part.contains('/')) {
+                    return "DNS Resolver is invalid"
+                }
+                val portError = resolverPortError(part)
+                if (portError != null) return portError
             }
+        } else {
+            if (resolver.any { it.isWhitespace() }) {
+                return "DNS Resolver must not contain spaces"
+            }
+            val authority = when (resolverKind) {
+                "doh" -> resolver.substring(8).substringBefore('/')
+                "dot" -> resolver.substring(6)
+                else -> resolver.substring(6)
+            }
+            if (authority.isEmpty() || authority.contains(',')) {
+                return "DNS Resolver is invalid"
+            }
+            if (resolverKind != "doh" && authority.contains('/')) {
+                return "DNS Resolver is invalid"
+            }
+            val portError = resolverPortError(authority)
+            if (portError != null) return portError
         }
-        if (dnsttRecordType !in DNSTT_RECORD_TYPES) {
-            return "Record Type must be one of ${DNSTT_RECORD_TYPES.joinToString()}"
+        val normalizedType = normalizeDnsttRecordType(dnsttRecordType)
+            ?: return "Custom Type is invalid: use AUTO, a qtype name like " +
+                "TXT/AAAA/HTTPS, a 1F label like 1FT5, TYPE28, or a number 1-65535"
+        if (dnsttEngine2 && normalizedType == "AUTO") {
+            return "Engine 2 / XQ needs an explicit Custom Type, not AUTO"
+        }
+        if (dnsttEngine2 && resolverKind != "udp") {
+            return "Engine 2 / XQ needs a UDP DNS Resolver"
         }
         if (!Regex("^[0-9a-fA-F]{64}$").matches(dnsttPubkey.trim())) {
             return "DNSTT Pubkey must be 64 hex characters"

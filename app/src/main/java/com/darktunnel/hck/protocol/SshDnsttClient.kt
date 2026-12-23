@@ -2,7 +2,8 @@ package com.darktunnel.hck.protocol
 
 import com.darktunnel.hck.DarkTunnelApplication
 import com.darktunnel.hck.model.AppSettings
-import com.darktunnel.hck.model.DNSTT_RECORD_TYPES
+import com.darktunnel.hck.model.dnsttRecordTypeCode
+import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.state.AppLog
@@ -179,25 +180,33 @@ class SshDnsttClient(
                 val dnsttPort = pickFreePort()
                 val domain = profile.dnsttDomain.trim().trimEnd('.')
                 val pubkey = profile.dnsttPubkey.trim().lowercase()
-                val recordType = profile.dnsttRecordType.trim().uppercase()
+                val recordType = normalizeDnsttRecordType(profile.dnsttRecordType)
+                    ?: throw IllegalArgumentException(
+                        "DNSTT custom type is invalid: '${profile.dnsttRecordType.trim()}'"
+                    )
+                val recordCode = dnsttRecordTypeCode(recordType)
                 AppLog.add(
                     LogLevel.INFO,
                     TAG,
-                    "Starting classic DNSTT: resolver=${resolver.first} ${resolver.second} " +
-                        "domain=$domain recordType=$recordType " +
+                    "Starting DNSTT: resolver=${resolver.first} ${resolver.second} " +
+                        "domain=$domain type=$recordType (qtype $recordCode) " +
+                        "engine=${if (profile.dnsttEngine2) "2/XQ" else "1/KCP"} " +
                         "pubkey=${pubkey.take(8)}... local=127.0.0.1:$dnsttPort"
                 )
-                val builder = ProcessBuilder(
+                val command = mutableListOf(
                     dnsttBin.absolutePath,
                     resolver.first,
                     resolver.second,
-                    "-record-type",
-                    recordType,
-                    "-pubkey",
-                    pubkey,
-                    domain,
-                    "127.0.0.1:$dnsttPort"
+                    "-utls",
+                    "none",
+                    "-type",
+                    recordType
                 )
+                if (profile.dnsttEngine2) command.add("-e2")
+                command.addAll(
+                    listOf("-pubkey", pubkey, domain, "127.0.0.1:$dnsttPort")
+                )
+                val builder = ProcessBuilder(command)
                 builder.environment()["GOMAXPROCS"] = "2"
                 builder.directory(ctx.filesDir)
                 builder.redirectErrorStream(true)
@@ -207,12 +216,12 @@ class SshDnsttClient(
                 currentCapture = capture
                 drainOutput(started, capture)
 
-                if (!waitForListen(started, dnsttPort)) {
+                if (!waitForReady(started, capture)) {
                     val output = capture.text()
                     failure = if (!isAlive(started)) {
                         processExitMessage(started, capture)
                     } else {
-                        "DNSTT client did not listen on 127.0.0.1:$dnsttPort" +
+                        "DNSTT client did not report READY for 127.0.0.1:$dnsttPort" +
                             if (output.isNotBlank()) ": ${output.take(500)}" else ""
                     }
                     AppLog.add(LogLevel.ERROR, TAG, failure ?: "dnstt listen failed")
@@ -303,8 +312,18 @@ class SshDnsttClient(
             return "DNSTT NS domain is invalid: '${profile.dnsttDomain.trim()}'"
         }
         if (profile.dnsttResolver.isBlank()) return "DNSTT DNS resolver is empty"
-        if (profile.dnsttRecordType.trim().uppercase() !in DNSTT_RECORD_TYPES) {
-            return "DNSTT record type must be one of ${DNSTT_RECORD_TYPES.joinToString()}"
+        val recordType = normalizeDnsttRecordType(profile.dnsttRecordType)
+            ?: return "DNSTT custom type is invalid: '${profile.dnsttRecordType.trim()}' " +
+                "(use AUTO, a qtype name like TXT/AAAA/HTTPS, a 1F label like 1FT5, " +
+                "TYPE28, or a number 1-65535)"
+        if (profile.dnsttEngine2) {
+            if (recordType == "AUTO") {
+                return "DNSTT engine 2 (XQ) needs an explicit custom type, not AUTO"
+            }
+            val resolver = parseResolver(profile.dnsttResolver)
+            if (resolver == null || resolver.first != "-udp") {
+                return "DNSTT engine 2 (XQ) needs a UDP DNS resolver"
+            }
         }
         if (!PUBKEY_REGEX.matches(profile.dnsttPubkey.trim())) {
             return "DNSTT pubkey must be 64 hex characters"
@@ -314,27 +333,54 @@ class SshDnsttClient(
 
     private fun parseResolver(raw: String): Pair<String, String>? {
         val value = raw.trim()
-        if (value.isEmpty() || value.any { it.isWhitespace() }) return null
+        if (value.isEmpty()) return null
         val lower = value.lowercase()
         return when {
             lower.startsWith("https://") -> {
-                val host = value.substringAfter("://").substringBefore('/').substringBefore(':')
-                if (host.isEmpty()) null else "-doh" to value
+                if (value.any { it.isWhitespace() }) return null
+                val authority = value.substringAfter("://").substringBefore('/')
+                if (authority.isEmpty() || authority.contains(',')) return null
+                val portPart = if (authority.startsWith("[")) {
+                    val close = authority.indexOf(']')
+                    if (close <= 1) return null
+                    val rest = authority.substring(close + 1)
+                    if (rest.isEmpty()) ""
+                    else if (rest.startsWith(":")) rest.substring(1)
+                    else return null
+                } else {
+                    if (authority.substringBefore(':').isEmpty()) return null
+                    authority.substringAfter(':', "")
+                }
+                if (portPart.isNotEmpty()) {
+                    val port = portPart.toIntOrNull() ?: return null
+                    if (port !in 1..65535) return null
+                }
+                "-doh" to value
             }
             lower.startsWith("tls://") -> {
+                if (value.any { it.isWhitespace() }) return null
                 val hostPort = normalizeHostPort(value.substring(6), 853) ?: return null
                 "-dot" to hostPort
             }
-            lower.startsWith("udp://") -> {
+            lower.startsWith("tcp://") -> {
+                if (value.any { it.isWhitespace() }) return null
                 val hostPort = normalizeHostPort(value.substring(6), 53) ?: return null
-                "-udp" to hostPort
+                "-tcp" to hostPort
             }
+            lower.startsWith("udp://") -> parseUdpResolvers(value.substring(6))
             lower.contains("://") -> null
-            else -> {
-                val hostPort = normalizeHostPort(value, 53) ?: return null
-                "-udp" to hostPort
-            }
+            else -> parseUdpResolvers(value)
         }
+    }
+
+    private fun parseUdpResolvers(value: String): Pair<String, String>? {
+        val parts = value.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return null
+        val normalized = parts.map { part ->
+            if (part.any { it.isWhitespace() }) return null
+            normalizeHostPort(part, 53) ?: return null
+        }.distinct()
+        return "-udp" to normalized.joinToString(",")
     }
 
     private fun normalizeHostPort(value: String, defaultPort: Int): String? {
@@ -542,18 +588,14 @@ class SshDnsttClient(
     private fun pickFreePort(): Int =
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
-    private suspend fun waitForListen(proc: Process, port: Int): Boolean {
+    private suspend fun waitForReady(proc: Process, capture: OutputCapture): Boolean {
         val deadline = System.currentTimeMillis() + DNSTT_LISTEN_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
             if (!isAlive(proc)) return false
-            val open = runCatching {
-                Socket().use { socket ->
-                    socket.connect(InetSocketAddress("127.0.0.1", port), 500)
-                    true
-                }
-            }.getOrDefault(false)
-            if (open) return true
-            delay(200)
+            if (capture.text().lineSequence().any { it.contains("READY ") }) {
+                return true
+            }
+            delay(100)
         }
         return false
     }
