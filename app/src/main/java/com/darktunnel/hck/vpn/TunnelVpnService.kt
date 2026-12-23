@@ -75,7 +75,7 @@ class TunnelVpnService : VpnService() {
         private const val TUN_PREFIX = 32
         private const val TUN2SOCKS_DNS_GATEWAY = "26.26.26.1:3053"
         private const val TUN_IPV6 = "fd00:2626:2626::1"
-        private const val ADVERTISED_DNS = TUN_IPV4
+        private const val ADVERTISED_DNS = "26.26.26.2"
         private const val DEFAULT_DNS_PRIMARY = "1.1.1.1"
         private const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     }

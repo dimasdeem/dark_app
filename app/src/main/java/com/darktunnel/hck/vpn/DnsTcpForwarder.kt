@@ -19,6 +19,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
@@ -49,6 +50,8 @@ class DnsTcpForwarder(
     private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
 
     private val udpPermits = Semaphore(MAX_CONCURRENT_UDP_QUERIES)
+
+    private val udpQueryLogCount = AtomicInteger(0)
 
     val port: Int
         get() = serverSocket?.localPort ?: 0
@@ -138,6 +141,13 @@ class DnsTcpForwarder(
         senderPort: Int
     ) {
         if (query.size < MIN_DNS_MESSAGE_BYTES || (query[2].toInt() and 0x80) != 0) return
+        if (udpQueryLogCount.incrementAndGet() <= 10) {
+            AppLog.add(
+                LogLevel.INFO,
+                TAG,
+                "DNS UDP query from $sender:$senderPort (${query.size}B)"
+            )
+        }
         val key = cacheKey(query)
         val cached = cache[key]
         if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
