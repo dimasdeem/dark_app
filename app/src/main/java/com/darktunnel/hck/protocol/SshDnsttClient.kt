@@ -257,7 +257,7 @@ class SshDnsttClient(
                     LogLevel.INFO,
                     TAG,
                     "SSH over classic DNSTT connected; local SOCKS5 listening on " +
-                        "127.0.0.1:$socksPort (TCP only, DNS via pdnsd forwarder)"
+                        "127.0.0.1:$socksPort (TCP only, DNS via local UDP forwarder)"
                 )
                 true
             } catch (t: Throwable) {

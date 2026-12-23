@@ -53,9 +53,10 @@ private sealed class ConnectOutcome {
  *  - XrayClient starts the bundled custom DeemXray arm64-v8a core and opens
  *    its local SOCKS inbound for tun2socks/proxy mode.
  *  - In VPN mode VpnService.Builder creates a TUN device (26.26.26.1/32) and
- *    Tun2SocksBridge launches the bundled target arm64 libpdnsd.so +
- *    libtun2socks(.so/-udp.so) executables to relay TUN packets to the local
- *    SOCKS listener; startup failure or process death is reported honestly.
+ *    Tun2SocksBridge runs the in-app DNS forwarder on UDP 3053 and launches
+ *    the bundled target arm64 libtun2socks-udp.so executable to relay TUN
+ *    packets to the local SOCKS listener; startup failure or process death
+ *    is reported honestly.
  *  - Proxy mode becomes CONNECTED only while the real protocol client and its
  *    local listener are alive.
  */
@@ -345,11 +346,11 @@ class TunnelVpnService : VpnService() {
                 AppLog.add(
                     LogLevel.ERROR,
                     TAG,
-                    "Native pdnsd/tun2socks bridge failed to start; stopping."
+                    "Native tun2socks/DNS bridge failed to start; stopping."
                 )
                 cleanupIfCurrent(gen)
                 return ConnectOutcome.Failed(
-                    "Native pdnsd/tun2socks bridge failed to start (see Logs)",
+                    "Native tun2socks/DNS bridge failed to start (see Logs)",
                     false
                 )
             }
@@ -372,7 +373,7 @@ class TunnelVpnService : VpnService() {
                 return client.lastError ?: "Protocol client stopped"
             }
             if (requireNativeBridge && !Tun2SocksBridge.isRunning()) {
-                return "Native pdnsd/tun2socks process stopped"
+                return "Native tun2socks/DNS bridge stopped"
             }
         }
         return "Cancelled"
@@ -428,7 +429,7 @@ class TunnelVpnService : VpnService() {
             LogLevel.INFO,
             TAG,
             "Establishing TUN: $TUN_IPV4/$TUN_PREFIX mtu=${settings.mtu} " +
-                "advertisedDns=$ADVERTISED_DNS pdnsdUpstream=${effectiveDnsPrimary(settings)},${effectiveDnsSecondary(settings)} " +
+                "advertisedDns=$ADVERTISED_DNS dnsUpstream=${effectiveDnsPrimary(settings)},${effectiveDnsSecondary(settings)} " +
                 "dnsgw=$TUN2SOCKS_DNS_GATEWAY"
         )
         return builder.establish()

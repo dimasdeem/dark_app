@@ -7,22 +7,34 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Collections
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlin.concurrent.thread
 
 class DnsTcpForwarder(
     private val socksPort: Int,
-    private val upstreamIps: List<String>
+    private val upstreamIps: List<String>,
+    private val udpPort: Int = DEFAULT_UDP_PORT
 ) {
+    private class CacheEntry(val response: ByteArray, val expiresAt: Long)
+
     @Volatile
     private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var udpSocket: DatagramSocket? = null
 
     @Volatile
     private var running = false
@@ -32,8 +44,19 @@ class DnsTcpForwarder(
     private val activeSockets: MutableSet<Socket> =
         Collections.synchronizedSet(mutableSetOf())
 
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
+
+    private val inFlight = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
+
+    private val udpPermits = Semaphore(MAX_CONCURRENT_UDP_QUERIES)
+
     val port: Int
         get() = serverSocket?.localPort ?: 0
+
+    fun isRunning(): Boolean {
+        val udp = udpSocket
+        return running && udp != null && !udp.isClosed
+    }
 
     @Synchronized
     fun start(): Boolean {
@@ -43,12 +66,17 @@ class DnsTcpForwarder(
         return try {
             socket.reuseAddress = true
             socket.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
+            val udp = DatagramSocket(null)
+            udp.reuseAddress = true
+            udp.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), udpPort))
+            udpSocket = udp
             running = true
             thread(isDaemon = true, name = "dns-tcp-forwarder") { acceptLoop(socket) }
+            thread(isDaemon = true, name = "dns-udp-forwarder") { udpLoop(udp) }
             AppLog.add(
                 LogLevel.INFO,
                 TAG,
-                "DNS forwarder listening on 127.0.0.1:${socket.localPort} " +
+                "DNS forwarder listening UDP 0.0.0.0:$udpPort and TCP 127.0.0.1:${socket.localPort} " +
                     "-> SOCKS5 127.0.0.1:$socksPort -> ${upstreamIps.joinToString(",")} (TCP/53, DoH/443)"
             )
             true
@@ -65,9 +93,174 @@ class DnsTcpForwarder(
         val server = serverSocket
         serverSocket = null
         runCatching { server?.close() }
+        val udp = udpSocket
+        udpSocket = null
+        runCatching { udp?.close() }
+        cache.clear()
+        inFlight.values.forEach { it.complete(null) }
+        inFlight.clear()
         val sockets = synchronized(activeSockets) { activeSockets.toList() }
         activeSockets.clear()
         sockets.forEach { runCatching { it.close() } }
+    }
+
+    private fun udpLoop(socket: DatagramSocket) {
+        val buffer = ByteArray(MAX_UDP_PACKET_BYTES)
+        while (running) {
+            val packet = DatagramPacket(buffer, buffer.size)
+            try {
+                socket.receive(packet)
+            } catch (_: Throwable) {
+                break
+            }
+            if (!running) break
+            val query = packet.data.copyOfRange(packet.offset, packet.offset + packet.length)
+            val sender = packet.address
+            val senderPort = packet.port
+            if (!udpPermits.tryAcquire()) {
+                sendUdp(socket, servfail(query), sender, senderPort)
+                continue
+            }
+            thread(isDaemon = true, name = "dns-udp-client") {
+                try {
+                    handleUdp(socket, query, sender, senderPort)
+                } finally {
+                    udpPermits.release()
+                }
+            }
+        }
+    }
+
+    private fun handleUdp(
+        socket: DatagramSocket,
+        query: ByteArray,
+        sender: InetAddress,
+        senderPort: Int
+    ) {
+        if (query.size < MIN_DNS_MESSAGE_BYTES || (query[2].toInt() and 0x80) != 0) return
+        val key = cacheKey(query)
+        val cached = cache[key]
+        if (cached != null && cached.expiresAt > System.currentTimeMillis()) {
+            sendUdp(socket, truncateForUdp(withQueryId(cached.response, query)), sender, senderPort)
+            return
+        }
+        if (cached != null) cache.remove(key, cached)
+        val future = CompletableFuture<ByteArray?>()
+        val existing = inFlight.putIfAbsent(key, future)
+        val response = if (existing != null) {
+            try {
+                existing.get(QUERY_BUDGET_MS + 2_000L, TimeUnit.MILLISECONDS)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            try {
+                val resolved = if (running) resolveQuery(query) else null
+                if (resolved != null && running) {
+                    if (cache.size >= MAX_CACHE_ENTRIES) cache.clear()
+                    cache[key] = CacheEntry(
+                        resolved.copyOf(),
+                        System.currentTimeMillis() + CACHE_TTL_MS
+                    )
+                }
+                future.complete(resolved)
+                resolved
+            } catch (t: Throwable) {
+                future.complete(null)
+                null
+            } finally {
+                inFlight.remove(key, future)
+            }
+        }
+        if (!running) return
+        sendUdp(
+            socket,
+            if (response != null) truncateForUdp(withQueryId(response, query)) else servfail(query),
+            sender,
+            senderPort
+        )
+    }
+
+    private fun sendUdp(
+        socket: DatagramSocket,
+        message: ByteArray,
+        sender: InetAddress,
+        senderPort: Int
+    ) {
+        if (message.isEmpty()) return
+        runCatching {
+            socket.send(DatagramPacket(message, message.size, sender, senderPort))
+        }
+    }
+
+    private fun withQueryId(response: ByteArray, query: ByteArray): ByteArray {
+        val copy = response.copyOf()
+        if (copy.size >= 2 && query.size >= 2) {
+            copy[0] = query[0]
+            copy[1] = query[1]
+        }
+        return copy
+    }
+
+    private fun truncateForUdp(response: ByteArray): ByteArray {
+        if (response.size <= MAX_UDP_RESPONSE_BYTES) return response
+        val end = questionEnd(response)
+        if (end <= MIN_DNS_MESSAGE_BYTES) return response.copyOf(MAX_UDP_RESPONSE_BYTES)
+        val truncated = response.copyOf(end)
+        truncated[2] = (truncated[2].toInt() or 0x02).toByte()
+        truncated[6] = 0
+        truncated[7] = 0
+        truncated[8] = 0
+        truncated[9] = 0
+        truncated[10] = 0
+        truncated[11] = 0
+        return truncated
+    }
+
+    private fun servfail(query: ByteArray): ByteArray {
+        if (query.size < MIN_DNS_MESSAGE_BYTES) return ByteArray(0)
+        val questionEnd = questionEnd(query)
+        val size = if (questionEnd > MIN_DNS_MESSAGE_BYTES) questionEnd else MIN_DNS_MESSAGE_BYTES
+        val response = ByteArray(size)
+        System.arraycopy(query, 0, response, 0, size)
+        response[2] = (0x81).toByte()
+        response[3] = (0x82).toByte()
+        response[6] = 0
+        response[7] = 0
+        response[8] = 0
+        response[9] = 0
+        response[10] = 0
+        response[11] = 0
+        return response
+    }
+
+    private fun questionEnd(query: ByteArray): Int {
+        var offset = MIN_DNS_MESSAGE_BYTES
+        while (offset < query.size) {
+            val length = query[offset].toInt() and 0xFF
+            if (length == 0) {
+                val end = offset + 1 + 4
+                return if (end <= query.size) end else -1
+            }
+            if (length > 63) return -1
+            offset += 1 + length
+        }
+        return -1
+    }
+
+    private fun cacheKey(query: ByteArray): String {
+        val end = questionEnd(query)
+        val start = if (end > MIN_DNS_MESSAGE_BYTES) MIN_DNS_MESSAGE_BYTES else 2
+        val stop = if (end > MIN_DNS_MESSAGE_BYTES) end else query.size
+        val builder = StringBuilder((stop - start) * 2 + 4)
+        builder.append((query[2].toInt() and 0xFF).toString(16).padStart(2, '0'))
+        builder.append((query[3].toInt() and 0xFF).toString(16).padStart(2, '0'))
+        for (index in start until stop) {
+            var value = query[index].toInt() and 0xFF
+            if (value in 0x41..0x5A) value += 0x20
+            builder.append(value.toString(16).padStart(2, '0'))
+        }
+        return builder.toString()
     }
 
     private fun acceptLoop(socket: ServerSocket) {
@@ -89,12 +282,10 @@ class DnsTcpForwarder(
     private fun handle(client: Socket) {
         try {
             client.soTimeout = CLIENT_IDLE_TIMEOUT_MS
-            while (running) {
-                val query = readClientQuery(client.getInputStream()) ?: break
-                if (!running) return
-                val response = resolveQuery(query) ?: return
-                writeFramed(client.getOutputStream(), response)
-            }
+            val query = readClientQuery(client.getInputStream()) ?: return
+            if (!running) return
+            val response = resolveQuery(query) ?: return
+            writeFramed(client.getOutputStream(), response)
         } catch (_: Throwable) {
         } finally {
             closeSocket(client)
@@ -472,5 +663,11 @@ class DnsTcpForwarder(
         const val DOH_RESPONSE_TIMEOUT_MS = 4_500
         const val MAX_HTTP_HEADER_BYTES = 8192
         const val MAX_HTTP_LINE_BYTES = 1024
+        const val DEFAULT_UDP_PORT = 3053
+        const val MAX_UDP_PACKET_BYTES = 4096
+        const val MAX_UDP_RESPONSE_BYTES = 1232
+        const val MAX_CONCURRENT_UDP_QUERIES = 64
+        const val MAX_CACHE_ENTRIES = 512
+        const val CACHE_TTL_MS = 30_000L
     }
 }

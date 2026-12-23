@@ -32,26 +32,22 @@ interface Tun2SocksDriver {
 }
 
 /**
- * Real Android driver for the target APK's arm64 helper executables:
- *  - nativeLibraryDir/libpdnsd.so        (pdnsd DNS proxy/cache, binds 0.0.0.0:3053)
- *  - nativeLibraryDir/libtun2socks-udp.so (UDP relay variant, --enable-udprelay)
- *
- * The binaries are ELF PIE executables, not JNI libraries, so they are started
- * with ProcessBuilder using the argument scheme recovered from the target
- * VpnService dex strings. Processes daemonize themselves (daemon=on / target
- * behavior); pid files live in filesDir and are used for liveness and stop.
+ * Real Android driver: the in-app DNS forwarder listens on UDP 0.0.0.0:3053
+ * and relays through the local SOCKS5 listener, while the target APK's arm64
+ * libtun2socks-udp.so helper relays TUN packets to the same SOCKS5 listener
+ * with --dnsgw pointing at the DNS forwarder. The helper is an ELF PIE
+ * executable, not a JNI library, so it is started with ProcessBuilder using
+ * the argument scheme recovered from the target VpnService dex strings; its
+ * pid file lives in filesDir and is used for liveness and stop.
  */
 private class NativeProcessDriver : Tun2SocksDriver {
-    override val name: String = "target-arm64-pdnsd-tun2socks"
+    override val name: String = "target-arm64-tun2socks-dns-forwarder"
 
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
     private var running = false
-
-    @Volatile
-    private var pdnsdPid = 0
 
     @Volatile
     private var tun2socksPid = 0
@@ -70,7 +66,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
 
     override fun isRunning(): Boolean {
         if (!running) return false
-        return isPidAlive(pdnsdPid) && isPidAlive(tun2socksPid)
+        return isPidAlive(tun2socksPid) && dnsForwarder?.isRunning() == true
     }
 
     @Synchronized
@@ -115,17 +111,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
             return false
         }
         val nativeDir = File(nativeDirPath)
-        val pdnsdBin = File(nativeDir, "libpdnsd.so")
         val tunLibName = "libtun2socks-udp.so"
         val tun2socksBin = File(nativeDir, tunLibName)
-        if (!ensureExecutable(pdnsdBin)) {
-            AppLog.add(
-                LogLevel.ERROR,
-                TAG,
-                "pdnsd binary missing or not executable: ${pdnsdBin.absolutePath}"
-            )
-            return false
-        }
         if (!ensureExecutable(tun2socksBin)) {
             AppLog.add(
                 LogLevel.ERROR,
@@ -146,45 +133,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
         }
         dnsForwarder = forwarder
 
-        try {
-            val confFile = File(filesDir, "pdnsd.conf")
-            confFile.writeText(buildPdnsdConfig(filesDir, forwarder.port), Charsets.UTF_8)
-            val cacheFile = File(filesDir, "pdnsd.cache")
-            if (!cacheFile.exists() && !cacheFile.createNewFile()) {
-                AppLog.add(LogLevel.WARN, TAG, "Could not pre-create pdnsd.cache")
-            }
-        } catch (t: Throwable) {
-            AppLog.add(LogLevel.ERROR, TAG, "Failed to write pdnsd config: ${t.message}")
-            stopLocked()
-            return false
-        }
-        File(filesDir, "pdnsd.pid").delete()
         File(filesDir, "tun2socks.pid").delete()
         File(filesDir, "tun2socks.sock").delete()
-
-        val pdnsdCommand = listOf(
-            pdnsdBin.absolutePath,
-            "-c",
-            File(filesDir, "pdnsd.conf").absolutePath
-        )
-        if (!launchDaemonProcess(pdnsdCommand, filesDir, "pdnsd")) {
-            AppLog.add(LogLevel.ERROR, TAG, "pdnsd failed to start")
-            stopLocked()
-            return false
-        }
-        val startedPdnsdPid = waitForPidFile(File(filesDir, "pdnsd.pid"), PID_WAIT_TIMEOUT_MS)
-        if (startedPdnsdPid <= 0 || !isPidAlive(startedPdnsdPid)) {
-            AppLog.add(LogLevel.ERROR, TAG, "pdnsd did not stay alive (pid file invalid or process dead)")
-            stopLocked()
-            return false
-        }
-        pdnsdPid = startedPdnsdPid
-        AppLog.add(
-            LogLevel.INFO,
-            TAG,
-            "pdnsd started (pid=$pdnsdPid, bind 0.0.0.0:3053, upstream via SOCKS5 " +
-                "127.0.0.1:${config.socks5Port} -> $dnsPrimary,$dnsSecondary:53)"
-        )
 
         val pidFile = File(filesDir, "tun2socks.pid").absolutePath
         val sockFile = File(filesDir, "tun2socks.sock").absolutePath
@@ -241,16 +191,11 @@ private class NativeProcessDriver : Tun2SocksDriver {
         } else {
             filesDir?.let { readPidFile(File(it, "tun2socks.pid")) } ?: 0
         }
-        val dnsPid = if (pdnsdPid > 0) {
-            pdnsdPid
-        } else {
-            filesDir?.let { readPidFile(File(it, "pdnsd.pid")) } ?: 0
-        }
+        val dnsPid = filesDir?.let { readPidFile(File(it, "pdnsd.pid")) } ?: 0
         val tunExpected = tun2socksLibName.ifBlank { "libtun2socks" }
         if (tunPid > 0) killPid(tunPid, tunExpected)
         if (dnsPid > 0) killPid(dnsPid, "libpdnsd")
         tun2socksPid = 0
-        pdnsdPid = 0
         tun2socksLibName = ""
         running = false
         filesDir?.let { dir ->
@@ -466,39 +411,6 @@ private class NativeProcessDriver : Tun2SocksDriver {
                 part.all { it.isDigit() } &&
                 (part.toIntOrNull() ?: -1) in 0..255
         }
-    }
-
-    private fun buildPdnsdConfig(filesDir: File, forwarderPort: Int): String {
-        val dir = filesDir.absolutePath
-        return """
-            global {
-                perm_cache = 1024;
-                cache_dir = $dir;
-                server_port = 3053;
-                server_ip = 0.0.0.0;
-                query_method = tcp_only;
-                min_ttl = 15m;
-                max_ttl = 1w;
-                timeout = 20;
-                daemon = on;
-                pid_file = $dir/pdnsd.pid;
-                debug = off;
-                verbosity = 0;
-            }
-            server {
-                label = upstream;
-                ip = 127.0.0.1;
-                port = $forwarderPort;
-                uptest = none;
-            }
-            rr {
-                name = localhost;
-                reverse = on;
-                a = 127.0.0.1;
-                owner = localhost;
-                soa = localhost,root.localhost,42,86400,900,86400,86400;
-            }
-        """.trimIndent() + "\n"
     }
 
     private companion object {
