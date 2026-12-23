@@ -74,7 +74,8 @@ class TunnelVpnService : VpnService() {
         private const val TUN_IPV4 = "26.26.26.1"
         private const val TUN_PREFIX = 32
         private const val TUN2SOCKS_DNS_GATEWAY = "26.26.26.1:3053"
-        private const val ADVERTISED_DNS = "1.0.0.0"
+        private const val TUN_IPV6 = "fd00:2626:2626::1"
+        private const val ADVERTISED_DNS = TUN_IPV4
         private const val DEFAULT_DNS_PRIMARY = "1.1.1.1"
         private const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     }
@@ -402,6 +403,7 @@ class TunnelVpnService : VpnService() {
             .setSession(getString(R.string.app_name))
             .setMtu(settings.mtu)
             .addAddress(TUN_IPV4, TUN_PREFIX)
+            .addAddress(TUN_IPV6, 128)
             .addDnsServer(ADVERTISED_DNS)
 
         // Target scheme: route public IPv4 through TUN while keeping common LAN
@@ -414,6 +416,8 @@ class TunnelVpnService : VpnService() {
                 "192.168.0.0" to 16
             )
         )
+
+        builder.addRoute("::", 0)
 
         // Exclude this app from the tunnel so the tunnel socket itself does not loop.
         try {
@@ -503,7 +507,7 @@ class TunnelVpnService : VpnService() {
                 AppLog.add(
                     LogLevel.WARN,
                     TAG,
-                    "DNS probe via tunnel failed: ${t.message ?: t.javaClass.simpleName}"
+                    "DNS forwarder probe failed: ${t.message ?: t.javaClass.simpleName}"
                 )
             }
             return
@@ -512,8 +516,7 @@ class TunnelVpnService : VpnService() {
         try {
             socket.soTimeout = 1000
             val id = (startedAt and 0xFFFF).toInt()
-            val label = "probe" + (startedAt % 100000000L)
-            val query = buildDnsQuery(id, "$label.example.com")
+            val query = buildDnsQuery(id, "example.com")
             val target = InetAddress.getByName("127.0.0.1")
             if (generation.get() != gen || !currentCoroutineContext().isActive) return
             socket.send(DatagramPacket(query, query.size, target, 3053))
@@ -529,7 +532,7 @@ class TunnelVpnService : VpnService() {
                 }
                 if (generation.get() != gen) return
                 if (response.length < 8) {
-                    AppLog.add(LogLevel.WARN, TAG, "DNS probe via tunnel: short response")
+                    AppLog.add(LogLevel.WARN, TAG, "DNS forwarder probe: short response")
                     return
                 }
                 val data = response.data
@@ -541,10 +544,10 @@ class TunnelVpnService : VpnService() {
                     AppLog.add(
                         LogLevel.INFO,
                         TAG,
-                        "DNS probe via tunnel OK (${elapsed}ms, rcode=$rcode, answers=$answers)"
+                        "DNS forwarder probe OK (${elapsed}ms, rcode=$rcode, answers=$answers)"
                     )
                 } else {
-                    AppLog.add(LogLevel.WARN, TAG, "DNS probe via tunnel: mismatched response id")
+                    AppLog.add(LogLevel.WARN, TAG, "DNS forwarder probe: mismatched response id")
                 }
                 return
             }
@@ -552,7 +555,7 @@ class TunnelVpnService : VpnService() {
                 AppLog.add(
                     LogLevel.WARN,
                     TAG,
-                    "DNS probe via tunnel failed after ${System.currentTimeMillis() - startedAt}ms: timeout"
+                    "DNS forwarder probe failed after ${System.currentTimeMillis() - startedAt}ms: timeout"
                 )
             }
         } catch (t: Throwable) {
@@ -561,7 +564,7 @@ class TunnelVpnService : VpnService() {
             AppLog.add(
                 LogLevel.WARN,
                 TAG,
-                "DNS probe via tunnel failed after ${elapsed}ms: " +
+                "DNS forwarder probe failed after ${elapsed}ms: " +
                     (t.message ?: t.javaClass.simpleName)
             )
         } finally {

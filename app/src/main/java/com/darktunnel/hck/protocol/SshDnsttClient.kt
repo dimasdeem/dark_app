@@ -30,6 +30,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class SshDnsttClient(
@@ -111,6 +112,8 @@ class SshDnsttClient(
 
     @Volatile
     private var currentCapture: OutputCapture? = null
+
+    private val socksLogCount = AtomicInteger(0)
 
     private val clientSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
@@ -490,6 +493,13 @@ class SshDnsttClient(
             val port = ((portBytes[0].toInt() and 0xFF) shl 8) or
                 (portBytes[1].toInt() and 0xFF)
             if (command != 0x01) {
+                if (socksLogCount.incrementAndGet() <= 10) {
+                    AppLog.add(
+                        LogLevel.WARN,
+                        TAG,
+                        "SOCKS command $command to $host:$port rejected (TCP only)"
+                    )
+                }
                 writeSocksReply(output, 0x07)
                 return
             }
@@ -514,6 +524,9 @@ class SshDnsttClient(
             client.soTimeout = 0
             writeSocksReply(output, 0x00)
             repliedSuccess = true
+            if (socksLogCount.incrementAndGet() <= 10) {
+                AppLog.add(LogLevel.INFO, TAG, "SOCKS TCP $host:$port connected via SSH")
+            }
 
             val pool = executor
             if (pool == null) return
