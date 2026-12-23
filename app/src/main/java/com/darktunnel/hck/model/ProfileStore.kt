@@ -12,8 +12,8 @@ data class ImportResult(
 )
 
 /**
- * Stores Xray profiles as one JSON array in the app's private files directory
- * (files/profiles.json). Legacy non-Xray profiles are ignored on load/import.
+ * Stores tunnel profiles as one JSON array in the app's private files directory
+ * (files/profiles.json). Unknown-protocol legacy profiles are ignored on load/import.
  */
 class ProfileStore(context: Context) {
     private val file = File(context.filesDir, "profiles.json")
@@ -48,8 +48,8 @@ class ProfileStore(context: Context) {
     }
 
     /**
-     * Accepts a JSON array of profile objects or one profile object. Non-Xray
-     * or unknown-protocol entries are skipped; every imported Xray profile gets
+     * Accepts a JSON array of profile objects or one profile object. Unknown
+     * protocol entries are skipped; every imported profile gets
      * a fresh id.
      */
     fun importJson(text: String): ImportResult {
@@ -81,10 +81,10 @@ class ProfileStore(context: Context) {
         } else {
             return ImportResult(
                 emptyList(),
-                "Only Xray profile JSON (array or object) is supported"
+                "Only profile JSON (array or object) is supported"
             )
         }
-        if (result.isEmpty()) return ImportResult(emptyList(), "No Xray profiles found")
+        if (result.isEmpty()) return ImportResult(emptyList(), "No supported profiles found")
         return ImportResult(result, null)
     }
 }

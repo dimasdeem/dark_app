@@ -5,20 +5,19 @@ import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 
 /**
- * Common interface for an Xray protocol client. A working client starts the
- * custom DeemXray core and exposes a local SOCKS inbound used by tun2socks
- * (VPN mode) or local apps (proxy mode).
+ * Common interface for a protocol client. A working client exposes a local
+ * SOCKS inbound used by tun2socks (VPN mode) or local apps (proxy mode).
  */
 interface ProtocolClient {
     val protocol: TunnelProtocol
 
-    /** Connects and returns true only when DeemXray and its SOCKS inbound are ready. */
+    /** Connects and returns true only when the tunnel and its SOCKS inbound are ready. */
     suspend fun connect(profile: TunnelProfile, settings: AppSettings): Boolean
 
-    /** Releases the core process. Must be safe to call in any state. */
+    /** Releases tunnel resources. Must be safe to call in any state. */
     fun disconnect()
 
-    /** True only while the core process is alive. */
+    /** True only while the tunnel is alive. */
     fun isConnected(): Boolean = false
 
     /** Last human-readable failure reason, if any. */
@@ -29,5 +28,8 @@ interface ProtocolClient {
 }
 
 object ProtocolClientFactory {
-    fun create(protocol: TunnelProtocol): ProtocolClient = XrayClient(protocol)
+    fun create(protocol: TunnelProtocol): ProtocolClient = when (protocol) {
+        TunnelProtocol.SSH_DNSTT -> SshDnsttClient(protocol)
+        else -> XrayClient(protocol)
+    }
 }

@@ -481,6 +481,8 @@ class XrayClient(
             }
             TunnelProtocol.V2RAY_CUSTOM_CONFIG ->
                 throw IllegalArgumentException("custom config does not use generated outbound")
+            TunnelProtocol.SSH_DNSTT ->
+                throw IllegalArgumentException("SSH DNSTT does not use the Xray core")
         }
         if (profile.mux &&
             (protocol == TunnelProtocol.VMESS || protocol == TunnelProtocol.VLESS)

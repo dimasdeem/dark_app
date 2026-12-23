@@ -11,3 +11,6 @@
 -dontwarn org.jetbrains.annotations.**
 
 -dontwarn kotlinx.**
+
+-keep class com.jcraft.jsch.** { *; }
+-dontwarn com.jcraft.jsch.**

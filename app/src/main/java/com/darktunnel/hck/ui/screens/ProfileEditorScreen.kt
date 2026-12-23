@@ -38,10 +38,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darktunnel.hck.R
+import com.darktunnel.hck.model.DNSTT_RECORD_TYPES
 import com.darktunnel.hck.model.TunnelMode
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
@@ -84,6 +86,14 @@ fun ProfileEditorScreen(
     var wsHeaderHost by remember(existing) { mutableStateOf(existing?.wsHeaderHost ?: "") }
     var grpcServiceName by remember(existing) { mutableStateOf(existing?.grpcServiceName ?: "") }
     var customConfig by remember(existing) { mutableStateOf(existing?.customConfig ?: "") }
+    var sshUsername by remember(existing) { mutableStateOf(existing?.sshUsername ?: "") }
+    var sshPassword by remember(existing) { mutableStateOf(existing?.password ?: "") }
+    var dnsttDomain by remember(existing) { mutableStateOf(existing?.dnsttDomain ?: "") }
+    var dnsttResolver by remember(existing) { mutableStateOf(existing?.dnsttResolver ?: "") }
+    var dnsttPubkey by remember(existing) { mutableStateOf(existing?.dnsttPubkey ?: "") }
+    var dnsttRecordType by remember(existing) {
+        mutableStateOf(existing?.dnsttRecordType ?: "TXT")
+    }
     var error by remember { mutableStateOf<String?>(null) }
 
     val isCustomConfig = protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
@@ -172,7 +182,12 @@ fun ProfileEditorScreen(
                 OutlinedTextField(
                     value = serverAddress,
                     onValueChange = { serverAddress = it },
-                    label = { Text("Target Server") },
+                    label = {
+                        Text(
+                            if (protocol == TunnelProtocol.SSH_DNSTT) "SSH Host"
+                            else "Target Server"
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -188,6 +203,50 @@ fun ProfileEditorScreen(
             }
 
             when (protocol) {
+                TunnelProtocol.SSH_DNSTT -> {
+                    EditorTextField("SSH Username", sshUsername) { sshUsername = it }
+                    EditorTextField(
+                        "SSH Password",
+                        sshPassword,
+                        isPassword = true
+                    ) { sshPassword = it }
+                    EditorTextField("NS Domain", dnsttDomain) { dnsttDomain = it }
+                    EditorTextField(
+                        "DNS Resolver (8.8.8.8, https:// DoH, tls:// DoT)",
+                        dnsttResolver
+                    ) {
+                        dnsttResolver = it
+                    }
+                    EditorTextField("DNSTT Pubkey (64 hex)", dnsttPubkey) { dnsttPubkey = it }
+                    FieldLabel("Record Type")
+                    DNSTT_RECORD_TYPES.chunked(4).forEach { rowItems ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            rowItems.forEach { type ->
+                                FilterChip(
+                                    selected = dnsttRecordType == type,
+                                    onClick = { dnsttRecordType = type },
+                                    label = { Text(type, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = AccentBlue.copy(alpha = 0.22f),
+                                        selectedLabelColor = AccentBlue,
+                                        labelColor = TextSecondary
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "Classic SlowDNS: SSH login goes through the DNSTT tunnel " +
+                            "to the SSH server the DNSTT server forwards to, so SSH " +
+                            "Host/Port above are the account details from your " +
+                            "provider. The DNS resolver must reach the NS domain.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                }
                 TunnelProtocol.VMESS, TunnelProtocol.VLESS, TunnelProtocol.TROJAN,
                 TunnelProtocol.SHADOWSOCKS -> {
                     EditorTextField("UUID", uuid) { uuid = it }
@@ -252,7 +311,13 @@ fun ProfileEditorScreen(
                         transportNetwork = transportNetwork,
                         wsPath = wsPath,
                         grpcServiceName = grpcServiceName,
-                        customConfig = customConfig
+                        customConfig = customConfig,
+                        sshUsername = sshUsername,
+                        sshPassword = sshPassword,
+                        dnsttDomain = dnsttDomain,
+                        dnsttResolver = dnsttResolver,
+                        dnsttPubkey = dnsttPubkey,
+                        dnsttRecordType = dnsttRecordType
                     )
                     if (validationError != null) {
                         error = validationError
@@ -271,6 +336,16 @@ fun ProfileEditorScreen(
                             wsPath = wsPath.trim().ifBlank { "/" },
                             wsHeaderHost = wsHeaderHost.trim(),
                             grpcServiceName = grpcServiceName.trim(),
+                            password = if (protocol == TunnelProtocol.SSH_DNSTT) {
+                                sshPassword
+                            } else {
+                                existing?.password ?: ""
+                            },
+                            sshUsername = sshUsername.trim(),
+                            dnsttDomain = dnsttDomain.trim().trimEnd('.'),
+                            dnsttResolver = dnsttResolver.trim(),
+                            dnsttPubkey = dnsttPubkey.trim().lowercase(),
+                            dnsttRecordType = dnsttRecordType,
                             customConfig = if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
                                 customConfig.trim()
                             } else {
@@ -308,7 +383,13 @@ private fun validateInput(
     transportNetwork: V2RayTransportNetwork,
     wsPath: String,
     grpcServiceName: String,
-    customConfig: String
+    customConfig: String,
+    sshUsername: String,
+    sshPassword: String,
+    dnsttDomain: String,
+    dnsttResolver: String,
+    dnsttPubkey: String,
+    dnsttRecordType: String
 ): String? {
     if (name.isBlank()) return "Config Name is required"
     if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
@@ -323,9 +404,74 @@ private fun validateInput(
         }
         return null
     }
-    if (host.isBlank()) return "Target Server is required"
-    if (host.any { it.isWhitespace() }) return "Target Server must not contain spaces"
+    val hostLabel = if (protocol == TunnelProtocol.SSH_DNSTT) "SSH Host" else "Target Server"
+    if (host.isBlank()) return "$hostLabel is required"
+    if (host.any { it.isWhitespace() }) return "$hostLabel must not contain spaces"
     if (port == null || port !in 1..65535) return "Port must be between 1 and 65535"
+
+    if (protocol == TunnelProtocol.SSH_DNSTT) {
+        if (sshUsername.isBlank()) return "SSH Username is required"
+        if (sshUsername.any { it.isWhitespace() }) {
+            return "SSH Username must not contain spaces"
+        }
+        if (sshPassword.isEmpty()) return "SSH Password is required"
+        val domain = dnsttDomain.trim().trimEnd('.')
+        val domainRegex = Regex(
+            "^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?" +
+                "(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$"
+        )
+        if (!domainRegex.matches(domain)) {
+            return "NS Domain must be a valid domain, e.g. ns.example.com"
+        }
+        val resolver = dnsttResolver.trim()
+        if (resolver.isEmpty()) return "DNS Resolver is required"
+        if (resolver.any { it.isWhitespace() }) {
+            return "DNS Resolver must not contain spaces"
+        }
+        val lowerResolver = resolver.lowercase()
+        val resolverAuthority = when {
+            lowerResolver.startsWith("https://") ->
+                resolver.substring(8).substringBefore('/').substringBefore(':')
+            lowerResolver.startsWith("tls://") -> resolver.substring(6)
+            lowerResolver.startsWith("udp://") -> resolver.substring(6)
+            lowerResolver.contains("://") ->
+                return "DNS Resolver must be an IP/host, https:// (DoH) or tls:// (DoT)"
+            else -> resolver
+        }
+        if (resolverAuthority.isEmpty()) return "DNS Resolver is invalid"
+        if (!lowerResolver.startsWith("https://")) {
+            if (resolverAuthority.contains('/')) return "DNS Resolver is invalid"
+            val resolverPort = when {
+                resolverAuthority.startsWith("[") -> {
+                    val close = resolverAuthority.indexOf(']')
+                    if (close <= 1) return "DNS Resolver is invalid"
+                    val rest = resolverAuthority.substring(close + 1)
+                    if (rest.isEmpty()) null
+                    else if (rest.startsWith(":")) rest.substring(1).toIntOrNull()
+                        ?: return "DNS Resolver port is invalid"
+                    else return "DNS Resolver is invalid"
+                }
+                resolverAuthority.count { it == ':' } == 1 -> {
+                    if (resolverAuthority.substringBefore(':').isEmpty()) {
+                        return "DNS Resolver is invalid"
+                    }
+                    resolverAuthority.substringAfter(':').toIntOrNull()
+                        ?: return "DNS Resolver port is invalid"
+                }
+                else -> null
+            }
+            if (resolverPort != null && resolverPort !in 1..65535) {
+                return "DNS Resolver port must be between 1 and 65535"
+            }
+        }
+        if (dnsttRecordType !in DNSTT_RECORD_TYPES) {
+            return "Record Type must be one of ${DNSTT_RECORD_TYPES.joinToString()}"
+        }
+        if (!Regex("^[0-9a-fA-F]{64}$").matches(dnsttPubkey.trim())) {
+            return "DNSTT Pubkey must be 64 hex characters"
+        }
+        return null
+    }
 
     when (protocol) {
         TunnelProtocol.VMESS, TunnelProtocol.VLESS -> {
@@ -338,7 +484,7 @@ private fun validateInput(
         TunnelProtocol.TROJAN, TunnelProtocol.SHADOWSOCKS -> {
             if (uuid.isBlank()) return "UUID/credential is required for ${protocol.label}"
         }
-        TunnelProtocol.V2RAY_CUSTOM_CONFIG -> Unit
+        TunnelProtocol.V2RAY_CUSTOM_CONFIG, TunnelProtocol.SSH_DNSTT -> Unit
     }
 
     if (transportNetwork == V2RayTransportNetwork.WEBSOCKET &&
@@ -379,6 +525,7 @@ private fun EditorTextField(
     label: String,
     value: String,
     singleLine: Boolean = true,
+    isPassword: Boolean = false,
     onChange: (String) -> Unit
 ) {
     OutlinedTextField(
@@ -386,6 +533,16 @@ private fun EditorTextField(
         onValueChange = onChange,
         label = { Text(label) },
         singleLine = singleLine,
+        visualTransformation = if (isPassword) {
+            PasswordVisualTransformation()
+        } else {
+            androidx.compose.ui.text.input.VisualTransformation.None
+        },
+        keyboardOptions = if (isPassword) {
+            KeyboardOptions(keyboardType = KeyboardType.Password)
+        } else {
+            KeyboardOptions.Default
+        },
         modifier = Modifier.fillMaxWidth()
     )
 }

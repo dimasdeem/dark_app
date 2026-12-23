@@ -231,7 +231,7 @@ fun ProfilesScreen(
             text = {
                 Column {
                     Text(
-                        "Paste an Xray profile JSON array or one profile object.",
+                        "Paste a profile JSON array or one profile object.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )

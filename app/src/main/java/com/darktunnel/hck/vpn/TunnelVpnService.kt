@@ -119,7 +119,7 @@ class TunnelVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 if (profile == null) {
-                    reportStartupError("Profile is not a supported Xray protocol")
+                    reportStartupError("Profile is not a supported protocol")
                     return START_NOT_STICKY
                 }
                 startConnection(profile)
@@ -304,7 +304,7 @@ class TunnelVpnService : VpnService() {
 
         if (!ok) {
             val error = client.lastError
-                ?: "${profile.protocol.label} DeemXray core failed to start"
+                ?: "${profile.protocol.label} failed to start"
             client.disconnect()
             clearActiveClient(client)
             return ConnectOutcome.Failed(error, retryable = true)
@@ -369,7 +369,7 @@ class TunnelVpnService : VpnService() {
         while (currentCoroutineContext().isActive) {
             delay(MONITOR_INTERVAL_MS)
             if (!client.isConnected()) {
-                return client.lastError ?: "Xray core process stopped"
+                return client.lastError ?: "Protocol client stopped"
             }
             if (requireNativeBridge && !Tun2SocksBridge.isRunning()) {
                 return "Native pdnsd/tun2socks process stopped"

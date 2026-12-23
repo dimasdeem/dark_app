@@ -3,8 +3,9 @@ package com.darktunnel.hck.model
 import org.json.JSONObject
 import java.util.UUID
 
-/** Xray-only tunnel types. Non-Xray legacy profiles are ignored on load/import. */
+/** Supported tunnel types. Unknown legacy profiles are ignored on load/import. */
 enum class TunnelProtocol(val label: String, val defaultPort: Int) {
+    SSH_DNSTT("SSH DNSTT (SlowDNS)", 22),
     VMESS("VMess", 443),
     VLESS("VLess", 443),
     TROJAN("Trojan", 443),
@@ -12,10 +13,12 @@ enum class TunnelProtocol(val label: String, val defaultPort: Int) {
     V2RAY_CUSTOM_CONFIG("V2Ray Custom Config", 443);
 
     companion object {
-        /** Returns null for unknown/non-Xray protocols instead of silently converting. */
         fun fromName(name: String?): TunnelProtocol? {
             val raw = name?.trim().orEmpty()
             if (raw.isEmpty()) return null
+            when (raw.uppercase().replace(' ', '_').replace('-', '_')) {
+                "SSH_DNSTT", "SSH+DNSTT", "SSH_SLOWDNS", "SLOWDNS", "DNSTT" -> return SSH_DNSTT
+            }
             return entries.firstOrNull {
                 it.name.equals(raw, ignoreCase = true) || it.label.equals(raw, ignoreCase = true)
             }
@@ -48,7 +51,9 @@ enum class V2RayTransportNetwork(val label: String) {
     }
 }
 
-/** A saved Xray tunnel configuration, serialised as one JSON object. */
+val DNSTT_RECORD_TYPES = listOf("TXT", "NULL", "NS", "CNAME", "MX", "SRV", "A", "SPF")
+
+/** A saved tunnel configuration, serialised as one JSON object. */
 data class TunnelProfile(
     val id: String = UUID.randomUUID().toString(),
     val name: String = "",
@@ -66,6 +71,11 @@ data class TunnelProfile(
     val wsHeaderHost: String = "",
     val grpcServiceName: String = "",
     val customConfig: String = "",
+    val sshUsername: String = "",
+    val dnsttDomain: String = "",
+    val dnsttResolver: String = "",
+    val dnsttPubkey: String = "",
+    val dnsttRecordType: String = "TXT",
     val encryptedLockedConfig: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -88,6 +98,11 @@ data class TunnelProfile(
         put("grpcServiceName", grpcServiceName)
         put("customConfig", customConfig)
         put("v2rayCustomConfig", customConfig)
+        put("sshUsername", sshUsername)
+        put("dnsttDomain", dnsttDomain)
+        put("dnsttResolver", dnsttResolver)
+        put("dnsttPubkey", dnsttPubkey)
+        put("dnsttRecordType", dnsttRecordType)
         put("encryptedLockedConfig", encryptedLockedConfig)
     }
 
@@ -107,7 +122,7 @@ data class TunnelProfile(
             return ""
         }
 
-        /** Returns null for legacy profiles whose protocol is not one of the Xray types. */
+        /** Returns null for legacy profiles whose protocol is not supported. */
         fun fromJson(json: JSONObject): TunnelProfile? {
             val protocol = TunnelProtocol.fromName(
                 json.firstString("protocol", "type")
@@ -143,6 +158,13 @@ data class TunnelProfile(
                 wsHeaderHost = json.firstString("wsHeaderHost", "headerHost"),
                 grpcServiceName = json.stringOr("grpcServiceName"),
                 customConfig = json.firstString("v2rayCustomConfig", "customConfig"),
+                sshUsername = json.firstString("sshUsername", "username"),
+                dnsttDomain = json.firstString("dnsttDomain", "nsDomain", "nameserverDomain"),
+                dnsttResolver = json.firstString("dnsttResolver", "dnsResolver", "resolver"),
+                dnsttPubkey = json.firstString("dnsttPubkey", "pubkey", "publicKey"),
+                dnsttRecordType = json.firstString("dnsttRecordType", "recordType", "qtype")
+                    .trim().uppercase()
+                    .takeIf { it in DNSTT_RECORD_TYPES } ?: "TXT",
                 encryptedLockedConfig = json.stringOr("encryptedLockedConfig")
             )
         }
