@@ -4,6 +4,8 @@ import com.darktunnel.hck.state.AppLog
 import com.darktunnel.hck.state.LogLevel
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
+import java.io.FileDescriptor
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -27,7 +29,8 @@ import kotlin.concurrent.thread
 class DnsTcpForwarder(
     private val socksPort: Int,
     private val upstreamIps: List<String>,
-    private val udpPort: Int = DEFAULT_UDP_PORT
+    private val udpPort: Int = DEFAULT_UDP_PORT,
+    private val tunFileDescriptor: FileDescriptor? = null
 ) {
     private class CacheEntry(val response: ByteArray, val expiresAt: Long)
 
@@ -52,6 +55,13 @@ class DnsTcpForwarder(
     private val udpPermits = Semaphore(MAX_CONCURRENT_UDP_QUERIES)
 
     private val udpQueryLogCount = AtomicInteger(0)
+
+    private val tunReplyLogCount = AtomicInteger(0)
+
+    private val tunWriteLock = Any()
+
+    @Volatile
+    private var tunOutput: FileOutputStream? = null
 
     val port: Int
         get() = serverSocket?.localPort ?: 0
@@ -202,9 +212,113 @@ class DnsTcpForwarder(
         senderPort: Int
     ) {
         if (message.isEmpty()) return
+        if (sender.hostAddress == TUN2SOCKS_NETIF_IP && tunFileDescriptor != null) {
+            if (sendViaTun(message, sender, senderPort)) return
+        }
         runCatching {
             socket.send(DatagramPacket(message, message.size, sender, senderPort))
         }
+    }
+
+    private fun sendViaTun(message: ByteArray, sender: InetAddress, senderPort: Int): Boolean {
+        val fd = tunFileDescriptor ?: return false
+        val packet = buildUdpPacket(
+            InetAddress.getByName(DNS_GATEWAY_IP),
+            udpPort,
+            sender,
+            senderPort,
+            message
+        )
+        return try {
+            synchronized(tunWriteLock) {
+                val out = tunOutput ?: FileOutputStream(fd).also { tunOutput = it }
+                out.write(packet)
+                out.flush()
+            }
+            val count = tunReplyLogCount.incrementAndGet()
+            if (count == 1 || count % 20 == 0) {
+                AppLog.add(
+                    LogLevel.INFO,
+                    TAG,
+                    "DNS reply via TUN to $sender:$senderPort (${message.size}B) (#$count)"
+                )
+            }
+            true
+        } catch (t: Throwable) {
+            AppLog.add(LogLevel.WARN, TAG, "DNS reply via TUN failed: ${t.message}")
+            false
+        }
+    }
+
+    private fun buildUdpPacket(
+        source: InetAddress,
+        sourcePort: Int,
+        destination: InetAddress,
+        destinationPort: Int,
+        payload: ByteArray
+    ): ByteArray {
+        val udpLength = 8 + payload.size
+        val packet = ByteArray(20 + udpLength)
+        packet[0] = 0x45
+        packet[2] = ((packet.size shr 8) and 0xFF).toByte()
+        packet[3] = (packet.size and 0xFF).toByte()
+        val id = tunReplyLogCount.get() and 0xFFFF
+        packet[4] = ((id shr 8) and 0xFF).toByte()
+        packet[5] = (id and 0xFF).toByte()
+        packet[8] = 64
+        packet[9] = 17
+        System.arraycopy(source.address, 0, packet, 12, 4)
+        System.arraycopy(destination.address, 0, packet, 16, 4)
+        val ipChecksum = checksum(packet, 0, 20)
+        packet[10] = ((ipChecksum shr 8) and 0xFF).toByte()
+        packet[11] = (ipChecksum and 0xFF).toByte()
+        packet[20] = ((sourcePort shr 8) and 0xFF).toByte()
+        packet[21] = (sourcePort and 0xFF).toByte()
+        packet[22] = ((destinationPort shr 8) and 0xFF).toByte()
+        packet[23] = (destinationPort and 0xFF).toByte()
+        packet[24] = ((udpLength shr 8) and 0xFF).toByte()
+        packet[25] = (udpLength and 0xFF).toByte()
+        System.arraycopy(payload, 0, packet, 28, payload.size)
+        var sum = 0L
+        sum += word(source.address, 0) + word(source.address, 2)
+        sum += word(destination.address, 0) + word(destination.address, 2)
+        sum += 17L + udpLength
+        sum += checksumSum(packet, 20, udpLength)
+        while (sum shr 16 != 0L) {
+            sum = (sum and 0xFFFF) + (sum shr 16)
+        }
+        var udpChecksum = (sum.inv() and 0xFFFF).toInt()
+        if (udpChecksum == 0) udpChecksum = 0xFFFF
+        packet[26] = ((udpChecksum shr 8) and 0xFF).toByte()
+        packet[27] = (udpChecksum and 0xFF).toByte()
+        return packet
+    }
+
+    private fun word(bytes: ByteArray, offset: Int): Long {
+        return (((bytes[offset].toInt() and 0xFF) shl 8) or
+            (bytes[offset + 1].toInt() and 0xFF)).toLong()
+    }
+
+    private fun checksumSum(bytes: ByteArray, offset: Int, length: Int): Long {
+        var sum = 0L
+        var index = offset
+        val end = offset + length
+        while (index + 1 < end) {
+            sum += word(bytes, index)
+            index += 2
+        }
+        if (index < end) {
+            sum += ((bytes[index].toInt() and 0xFF) shl 8).toLong()
+        }
+        return sum
+    }
+
+    private fun checksum(bytes: ByteArray, offset: Int, length: Int): Int {
+        var sum = checksumSum(bytes, offset, length)
+        while (sum shr 16 != 0L) {
+            sum = (sum and 0xFFFF) + (sum shr 16)
+        }
+        return (sum.inv() and 0xFFFF).toInt()
     }
 
     private fun withQueryId(response: ByteArray, query: ByteArray): ByteArray {
@@ -705,6 +819,8 @@ class DnsTcpForwarder(
         const val MAX_HTTP_HEADER_BYTES = 8192
         const val MAX_HTTP_LINE_BYTES = 1024
         const val DEFAULT_UDP_PORT = 3053
+        const val DNS_GATEWAY_IP = "26.26.26.1"
+        const val TUN2SOCKS_NETIF_IP = "26.26.26.2"
         const val MAX_UDP_PACKET_BYTES = 4096
         const val MAX_UDP_RESPONSE_BYTES = 1232
         const val MAX_CONCURRENT_UDP_QUERIES = 64

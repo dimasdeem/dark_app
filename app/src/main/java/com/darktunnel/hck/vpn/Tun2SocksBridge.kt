@@ -129,7 +129,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
 
         val forwarder = DnsTcpForwarder(
             socksPort = config.socks5Port,
-            upstreamIps = listOf(dnsPrimary, dnsSecondary).distinct()
+            upstreamIps = listOf(dnsPrimary, dnsSecondary).distinct(),
+            tunFileDescriptor = config.tunFileDescriptor
         )
         if (!forwarder.start()) {
             AppLog.add(LogLevel.ERROR, TAG, "DNS forwarder failed to start")

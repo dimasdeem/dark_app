@@ -74,7 +74,6 @@ class TunnelVpnService : VpnService() {
         private const val TUN_IPV4 = "26.26.26.1"
         private const val TUN_PREFIX = 32
         private const val TUN2SOCKS_DNS_GATEWAY = "26.26.26.1:3053"
-        private const val TUN_IPV6 = "fd00:2626:2626::1"
         private const val ADVERTISED_DNS = "1.0.0.0"
         private const val DEFAULT_DNS_PRIMARY = "1.1.1.1"
         private const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
@@ -405,7 +404,6 @@ class TunnelVpnService : VpnService() {
             .setSession(getString(R.string.app_name))
             .setMtu(settings.mtu)
             .addAddress(TUN_IPV4, TUN_PREFIX)
-            .addAddress(TUN_IPV6, 128)
             .addDnsServer(ADVERTISED_DNS)
 
         addRoutesExcluding(
@@ -416,8 +414,6 @@ class TunnelVpnService : VpnService() {
                 "192.168.0.0" to 16
             )
         )
-
-        builder.addRoute("::", 0)
 
         // Exclude this app from the tunnel so the tunnel socket itself does not loop.
         try {
