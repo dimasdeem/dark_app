@@ -342,7 +342,8 @@ class TunnelVpnService : VpnService() {
                 socksPort = effectiveSocksPort,
                 dnsIp = effectiveDnsPrimary(settings),
                 mtu = settings.mtu,
-                dnsSecondary = effectiveDnsSecondary(settings)
+                dnsSecondary = effectiveDnsSecondary(settings),
+                enableUdpRelay = profile.protocol != TunnelProtocol.SSH_DNSTT
             )
             if (!bridgeOk) {
                 AppLog.add(

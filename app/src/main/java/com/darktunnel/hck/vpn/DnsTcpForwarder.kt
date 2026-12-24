@@ -141,12 +141,16 @@ class DnsTcpForwarder(
         senderPort: Int
     ) {
         if (query.size < MIN_DNS_MESSAGE_BYTES || (query[2].toInt() and 0x80) != 0) return
-        if (udpQueryLogCount.incrementAndGet() <= 10) {
+        if (udpQueryLogCount.incrementAndGet() <= 30) {
             AppLog.add(
                 LogLevel.INFO,
                 TAG,
-                "DNS UDP query from $sender:$senderPort (${query.size}B)"
+                "DNS UDP query from $sender:$senderPort (${query.size}B) qtype=${questionType(query)}"
             )
+        }
+        if (questionType(query) in IPV6_ONLY_QTYPES) {
+            sendUdp(socket, nodata(query), sender, senderPort)
+            return
         }
         val key = cacheKey(query)
         val cached = cache[key]
@@ -244,6 +248,29 @@ class DnsTcpForwarder(
         return response
     }
 
+    private fun questionType(query: ByteArray): Int {
+        val end = questionEnd(query)
+        if (end <= MIN_DNS_MESSAGE_BYTES) return -1
+        return ((query[end - 4].toInt() and 0xFF) shl 8) or (query[end - 3].toInt() and 0xFF)
+    }
+
+    private fun nodata(query: ByteArray): ByteArray {
+        if (query.size < MIN_DNS_MESSAGE_BYTES) return ByteArray(0)
+        val questionEnd = questionEnd(query)
+        val size = if (questionEnd > MIN_DNS_MESSAGE_BYTES) questionEnd else MIN_DNS_MESSAGE_BYTES
+        val response = ByteArray(size)
+        System.arraycopy(query, 0, response, 0, size)
+        response[2] = (0x81).toByte()
+        response[3] = (0x80).toByte()
+        response[6] = 0
+        response[7] = 0
+        response[8] = 0
+        response[9] = 0
+        response[10] = 0
+        response[11] = 0
+        return response
+    }
+
     private fun questionEnd(query: ByteArray): Int {
         var offset = MIN_DNS_MESSAGE_BYTES
         while (offset < query.size) {
@@ -294,6 +321,10 @@ class DnsTcpForwarder(
             client.soTimeout = CLIENT_IDLE_TIMEOUT_MS
             val query = readClientQuery(client.getInputStream()) ?: return
             if (!running) return
+            if (questionType(query) in IPV6_ONLY_QTYPES) {
+                writeFramed(client.getOutputStream(), nodata(query))
+                return
+            }
             val response = resolveQuery(query) ?: return
             writeFramed(client.getOutputStream(), response)
         } catch (_: Throwable) {
@@ -679,5 +710,6 @@ class DnsTcpForwarder(
         const val MAX_CONCURRENT_UDP_QUERIES = 64
         const val MAX_CACHE_ENTRIES = 512
         const val CACHE_TTL_MS = 30_000L
+        val IPV6_ONLY_QTYPES = setOf(28, 64, 65)
     }
 }

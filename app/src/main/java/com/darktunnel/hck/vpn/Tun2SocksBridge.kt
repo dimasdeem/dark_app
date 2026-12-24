@@ -19,7 +19,8 @@ data class Tun2SocksConfig(
     val socks5Port: Int,
     val dnsIp: String,
     val mtu: Int,
-    val dnsSecondary: String = ""
+    val dnsSecondary: String = "",
+    val enableUdpRelay: Boolean = true
 )
 
 /**
@@ -143,7 +144,7 @@ private class NativeProcessDriver : Tun2SocksDriver {
         val pidFile = File(filesDir, "tun2socks.pid").absolutePath
         val sockFile = File(filesDir, "tun2socks.sock").absolutePath
         val tunArgs = mutableListOf<String>()
-        tunArgs.add("--enable-udprelay")
+        if (config.enableUdpRelay) tunArgs.add("--enable-udprelay")
         tunArgs.addAll(
             listOf(
                 "--netif-ipaddr", "26.26.26.2",
@@ -185,7 +186,8 @@ private class NativeProcessDriver : Tun2SocksDriver {
             LogLevel.INFO,
             TAG,
             "tun2socks started (pid=$tun2socksPid, $tunLibName, tunFd=${config.tunFd}, " +
-                "socks5=${config.socks5Port}, dnsgw=26.26.26.1:3053)"
+                "socks5=${config.socks5Port}, dnsgw=26.26.26.1:3053, " +
+                "udprelay=${config.enableUdpRelay})"
         )
         return true
     }
@@ -495,7 +497,8 @@ object Tun2SocksBridge {
         socksPort: Int,
         dnsIp: String,
         mtu: Int,
-        dnsSecondary: String = ""
+        dnsSecondary: String = "",
+        enableUdpRelay: Boolean = true
     ): Boolean {
         val config = Tun2SocksConfig(
             tunFd = tunFd,
@@ -503,7 +506,8 @@ object Tun2SocksBridge {
             socks5Port = socksPort,
             dnsIp = dnsIp,
             mtu = mtu,
-            dnsSecondary = dnsSecondary
+            dnsSecondary = dnsSecondary,
+            enableUdpRelay = enableUdpRelay
         )
         val activeDriver = driver
         if (!runCatching { activeDriver.isAvailable() }.getOrDefault(false)) {

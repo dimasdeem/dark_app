@@ -114,6 +114,7 @@ class SshDnsttClient(
     private var currentCapture: OutputCapture? = null
 
     private val socksLogCount = AtomicInteger(0)
+    private val socksRejectLogCount = AtomicInteger(0)
 
     private val clientSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
@@ -493,7 +494,7 @@ class SshDnsttClient(
             val port = ((portBytes[0].toInt() and 0xFF) shl 8) or
                 (portBytes[1].toInt() and 0xFF)
             if (command != 0x01) {
-                if (socksLogCount.incrementAndGet() <= 10) {
+                if (socksRejectLogCount.incrementAndGet() <= 10) {
                     AppLog.add(
                         LogLevel.WARN,
                         TAG,
@@ -524,7 +525,7 @@ class SshDnsttClient(
             client.soTimeout = 0
             writeSocksReply(output, 0x00)
             repliedSuccess = true
-            if (socksLogCount.incrementAndGet() <= 10) {
+            if (socksLogCount.incrementAndGet() <= 60) {
                 AppLog.add(LogLevel.INFO, TAG, "SOCKS TCP $host:$port connected via SSH")
             }
 
