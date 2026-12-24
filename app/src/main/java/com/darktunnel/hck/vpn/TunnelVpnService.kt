@@ -75,7 +75,7 @@ class TunnelVpnService : VpnService() {
         private const val TUN_PREFIX = 32
         private const val TUN2SOCKS_DNS_GATEWAY = "26.26.26.1:3053"
         private const val TUN_IPV6 = "fd00:2626:2626::1"
-        private const val ADVERTISED_DNS = "26.26.26.2"
+        private const val ADVERTISED_DNS = "1.0.0.0"
         private const val DEFAULT_DNS_PRIMARY = "1.1.1.1"
         private const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     }
@@ -338,6 +338,7 @@ class TunnelVpnService : VpnService() {
                 ?: settings.socks5Port
             val bridgeOk = Tun2SocksBridge.start(
                 tunFd = fd.fd,
+                tunFileDescriptor = fd.fileDescriptor,
                 socksPort = effectiveSocksPort,
                 dnsIp = effectiveDnsPrimary(settings),
                 mtu = settings.mtu,
@@ -406,8 +407,6 @@ class TunnelVpnService : VpnService() {
             .addAddress(TUN_IPV6, 128)
             .addDnsServer(ADVERTISED_DNS)
 
-        // Target scheme: route public IPv4 through TUN while keeping common LAN
-        // ranges off the tunnel; tun2socks uses 26.26.26.2/24 and dnsgw 26.26.26.1:3053.
         addRoutesExcluding(
             builder,
             listOf(

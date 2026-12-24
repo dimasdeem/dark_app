@@ -1,10 +1,13 @@
 package com.darktunnel.hck.vpn
 
 import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.util.Log
 import com.darktunnel.hck.state.AppLog
 import com.darktunnel.hck.state.LogLevel
 import java.io.File
+import java.io.FileDescriptor
 import java.net.InetAddress
 
 /**
@@ -12,6 +15,7 @@ import java.net.InetAddress
  */
 data class Tun2SocksConfig(
     val tunFd: Int,
+    val tunFileDescriptor: FileDescriptor,
     val socks5Port: Int,
     val dnsIp: String,
     val mtu: Int,
@@ -167,6 +171,15 @@ private class NativeProcessDriver : Tun2SocksDriver {
         }
         tun2socksPid = startedTunPid
         tun2socksLibName = tunLibName
+        if (!sendTunFd(sockFile, config.tunFileDescriptor)) {
+            AppLog.add(
+                LogLevel.ERROR,
+                TAG,
+                "tun2socks started but TUN fd could not be sent via sock; stopping"
+            )
+            stopLocked()
+            return false
+        }
         running = true
         AppLog.add(
             LogLevel.INFO,
@@ -204,6 +217,33 @@ private class NativeProcessDriver : Tun2SocksDriver {
             File(dir, "tun2socks.sock").delete()
         }
         forwarder?.stop()
+    }
+
+    private fun sendTunFd(sockPath: String, tunFileDescriptor: FileDescriptor): Boolean {
+        var delayMs = 50L
+        for (attempt in 0..5) {
+            try {
+                Thread.sleep(delayMs)
+                LocalSocket().use { socket ->
+                    socket.connect(
+                        LocalSocketAddress(sockPath, LocalSocketAddress.Namespace.FILESYSTEM)
+                    )
+                    socket.setFileDescriptorsForSend(arrayOf(tunFileDescriptor))
+                    socket.outputStream.write(42)
+                    socket.outputStream.flush()
+                }
+                AppLog.add(
+                    LogLevel.INFO,
+                    TAG,
+                    "TUN fd sent to tun2socks via sock (attempt ${attempt + 1})"
+                )
+                return true
+            } catch (t: Throwable) {
+                AppLog.add(LogLevel.WARN, TAG, "Send fd attempt ${attempt + 1}: ${t.message}")
+            }
+            delayMs = delayMs shl 1
+        }
+        return false
     }
 
     private fun launchDaemonProcess(command: List<String>, workDir: File, tag: String): Boolean {
@@ -451,6 +491,7 @@ object Tun2SocksBridge {
 
     fun start(
         tunFd: Int,
+        tunFileDescriptor: FileDescriptor,
         socksPort: Int,
         dnsIp: String,
         mtu: Int,
@@ -458,6 +499,7 @@ object Tun2SocksBridge {
     ): Boolean {
         val config = Tun2SocksConfig(
             tunFd = tunFd,
+            tunFileDescriptor = tunFileDescriptor,
             socks5Port = socksPort,
             dnsIp = dnsIp,
             mtu = mtu,
