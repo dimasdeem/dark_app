@@ -31,7 +31,7 @@ import kotlin.concurrent.thread
  *
  * Serves VMess, VLess, Trojan, Shadowsocks and raw V2Ray Custom Config. The
  * resolved local SOCKS port (settings or an existing custom-config SOCKS
- * inbound) is exposed via localSocksPort for tun2socks and readiness checks.
+ * inbound) is exposed via localSocksPort for hev-socks5-tunnel and readiness checks.
  */
 class XrayClient(
     override val protocol: TunnelProtocol
@@ -545,17 +545,30 @@ class XrayClient(
                     listen == "localhost" ||
                     listen == "::"
             ) {
-                "existing SOCKS inbound must listen on 127.0.0.1 or 0.0.0.0 for tun2socks"
+                "existing SOCKS inbound must listen on 127.0.0.1 or 0.0.0.0 for hev-socks5-tunnel"
             }
             val port = existingSocks.optInt("port", 0)
             validateConfigStructure(parsed, port)
+            val socksSettings = existingSocks.optJSONObject("settings")
+                ?: JSONObject().also { existingSocks.put("settings", it) }
+            val udpWasEnabled = socksSettings.optBoolean("udp", false)
+            if (!udpWasEnabled) {
+                socksSettings.put("udp", true)
+                if (socksSettings.optString("ip", "").isBlank()) {
+                    socksSettings.put("ip", "127.0.0.1")
+                }
+            }
             AppLog.add(
                 LogLevel.INFO,
                 protocol.name,
-                "Custom config loaded; using existing SOCKS inbound 127.0.0.1:$port"
+                "Custom config loaded; using existing SOCKS inbound 127.0.0.1:$port" +
+                    if (udpWasEnabled) "" else " (UDP enabled for hev-socks5-tunnel DNS)"
             )
-            // Raw JSON is used as-is when a usable SOCKS inbound already exists.
-            return PreparedConfig(raw, port, extractDnsttEnv(parsed))
+            return PreparedConfig(
+                if (udpWasEnabled) raw else parsed.toString(),
+                port,
+                extractDnsttEnv(parsed)
+            )
         }
         if (hasAnySocksInbound(inbounds)) {
             throw IllegalArgumentException(

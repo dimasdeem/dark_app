@@ -110,7 +110,7 @@ fun SettingsScreen(viewModel: TunnelViewModel) {
 
             SettingSwitch(
                 label = "Custom DNS",
-                description = "Enable custom dns for pdnsd upstream",
+                description = "IPv4 DNS for Xray profiles; SSH SlowDNS uses mapped DNS",
                 checked = customDnsEnabled,
                 onChange = { customDnsEnabled = it; saved = false; saveError = null }
             )

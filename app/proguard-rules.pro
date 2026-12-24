@@ -4,6 +4,11 @@
 -keep class com.darktunnel.hck.vpn.TunnelVpnService { *; }
 -keep class com.darktunnel.hck.vpn.VpnNotificationReceiver { *; }
 
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class com.deemxray.hck.service.TProxyService { *; }
+
 # org.json is used directly for config/profile/settings JSON.
 -keep class org.json.** { *; }
 

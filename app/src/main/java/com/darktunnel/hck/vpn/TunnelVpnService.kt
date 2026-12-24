@@ -36,9 +36,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicLong
 
 private sealed class ConnectOutcome {
@@ -50,13 +50,16 @@ private sealed class ConnectOutcome {
  * Foreground VPN service.
  *
  * Flow:
- *  - XrayClient starts the bundled custom DeemXray arm64-v8a core and opens
- *    its local SOCKS inbound for tun2socks/proxy mode.
- *  - In VPN mode VpnService.Builder creates a TUN device (26.26.26.1/32) and
- *    Tun2SocksBridge runs the in-app DNS forwarder on UDP 3053 and launches
- *    the bundled target arm64 libtun2socks-udp.so executable to relay TUN
- *    packets to the local SOCKS listener; startup failure or process death
- *    is reported honestly.
+ *  - The protocol client runs separately from the TUN bridge: XrayClient
+ *    starts the bundled custom DeemXray arm64-v8a core process, and the SSH
+ *    SlowDNS client runs its own DNSTT process plus SSH session. Both expose
+ *    a local SOCKS5 listener.
+ *  - In VPN mode VpnService.Builder creates a TUN device (198.18.0.1/32) and
+ *    HevTunnelBridge runs the bundled DeemXray arm64-v8a
+ *    libhev-socks5-tunnel.so in-process to relay TUN packets to that SOCKS5
+ *    listener. Xray profiles advertise the custom/default DNS servers and
+ *    DNS goes through SOCKS5 UDP; SSH SlowDNS is TCP-only, so it uses hev
+ *    mapped DNS and domains are resolved by the SSH server.
  *  - Proxy mode becomes CONNECTED only while the real protocol client and its
  *    local listener are alive.
  */
@@ -71,10 +74,8 @@ class TunnelVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val RECONNECT_DELAY_MS = 3000L
         private const val MONITOR_INTERVAL_MS = 1500L
-        private const val TUN_IPV4 = "26.26.26.1"
+        private const val TUN_IPV4 = "198.18.0.1"
         private const val TUN_PREFIX = 32
-        private const val TUN2SOCKS_DNS_GATEWAY = "26.26.26.1:3053"
-        private const val ADVERTISED_DNS = "1.0.0.0"
         private const val DEFAULT_DNS_PRIMARY = "1.1.1.1"
         private const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     }
@@ -90,7 +91,13 @@ class TunnelVpnService : VpnService() {
     private var probeJob: Job? = null
 
     @Volatile
-    private var probeSocket: DatagramSocket? = null
+    private var probeSocket: Socket? = null
+
+    @Volatile
+    private var probeSocksPort: Int = 0
+
+    @Volatile
+    private var probeDnsPrimary: String = DEFAULT_DNS_PRIMARY
 
     @Volatile
     private var currentStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED
@@ -98,7 +105,7 @@ class TunnelVpnService : VpnService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        Tun2SocksBridge.initialize(applicationContext)
+        HevTunnelBridge.initialize(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -154,7 +161,7 @@ class TunnelVpnService : VpnService() {
             stopProbe()
             activeClient?.disconnect()
             activeClient = null
-            Tun2SocksBridge.stop()
+            HevTunnelBridge.stop()
             closeTun()
             newGen
         }
@@ -318,8 +325,9 @@ class TunnelVpnService : VpnService() {
         }
 
         if (profile.mode == TunnelMode.VPN) {
+            val mapDns = profile.protocol == TunnelProtocol.SSH_DNSTT
             val fd = try {
-                establishTun(settings)
+                establishTun(settings, mapDns)
             } catch (t: Throwable) {
                 AppLog.add(LogLevel.ERROR, TAG, "Could not establish VPN interface: ${t.message}")
                 null
@@ -335,24 +343,23 @@ class TunnelVpnService : VpnService() {
             tunInterface = fd
             val effectiveSocksPort = client.localSocksPort.takeIf { it in 1..65535 }
                 ?: settings.socks5Port
-            val bridgeOk = Tun2SocksBridge.start(
+            probeSocksPort = effectiveSocksPort
+            probeDnsPrimary = effectiveDnsPrimary(settings)
+            val bridgeOk = HevTunnelBridge.start(
                 tunFd = fd.fd,
-                tunFileDescriptor = fd.fileDescriptor,
                 socksPort = effectiveSocksPort,
-                dnsIp = effectiveDnsPrimary(settings),
                 mtu = settings.mtu,
-                dnsSecondary = effectiveDnsSecondary(settings),
-                enableUdpRelay = profile.protocol != TunnelProtocol.SSH_DNSTT
+                mapDns = mapDns
             )
             if (!bridgeOk) {
                 AppLog.add(
                     LogLevel.ERROR,
                     TAG,
-                    "Native tun2socks/DNS bridge failed to start; stopping."
+                    "hev-socks5-tunnel failed to start; stopping."
                 )
                 cleanupIfCurrent(gen)
                 return ConnectOutcome.Failed(
-                    "Native tun2socks/DNS bridge failed to start (see Logs)",
+                    "hev-socks5-tunnel failed to start (see Logs)",
                     false
                 )
             }
@@ -374,8 +381,8 @@ class TunnelVpnService : VpnService() {
             if (!client.isConnected()) {
                 return client.lastError ?: "Protocol client stopped"
             }
-            if (requireNativeBridge && !Tun2SocksBridge.isRunning()) {
-                return "Native tun2socks/DNS bridge stopped"
+            if (requireNativeBridge && !HevTunnelBridge.isRunning()) {
+                return "hev-socks5-tunnel stopped"
             }
         }
         return "Cancelled"
@@ -387,7 +394,7 @@ class TunnelVpnService : VpnService() {
         } else {
             DEFAULT_DNS_PRIMARY
         }
-        return primary.ifBlank { DEFAULT_DNS_PRIMARY }
+        return primary.takeIf { isValidIpv4(it) } ?: DEFAULT_DNS_PRIMARY
     }
 
     private fun effectiveDnsSecondary(settings: AppSettings): String {
@@ -396,15 +403,36 @@ class TunnelVpnService : VpnService() {
         } else {
             DEFAULT_DNS_SECONDARY
         }
-        return secondary.ifBlank { DEFAULT_DNS_SECONDARY }
+        return secondary.takeIf { isValidIpv4(it) } ?: DEFAULT_DNS_SECONDARY
     }
 
-    private fun establishTun(settings: AppSettings): ParcelFileDescriptor? {
+    private fun isValidIpv4(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.toIntOrNull() ?: -1) in 0..255
+        }
+    }
+
+    private fun establishTun(
+        settings: AppSettings,
+        mapDns: Boolean
+    ): ParcelFileDescriptor? {
+        val advertisedDns = if (mapDns) {
+            listOf(HevTunnelBridge.MAP_DNS_ADDRESS)
+        } else {
+            listOf(effectiveDnsPrimary(settings), effectiveDnsSecondary(settings))
+                .distinct()
+        }
         val builder = Builder()
             .setSession(getString(R.string.app_name))
             .setMtu(settings.mtu)
+            .setBlocking(false)
             .addAddress(TUN_IPV4, TUN_PREFIX)
-            .addDnsServer(ADVERTISED_DNS)
+        advertisedDns.forEach { dns ->
+            builder.addDnsServer(dns)
+            builder.addRoute(dns, 32)
+        }
 
         addRoutesExcluding(
             builder,
@@ -429,8 +457,12 @@ class TunnelVpnService : VpnService() {
             LogLevel.INFO,
             TAG,
             "Establishing TUN: $TUN_IPV4/$TUN_PREFIX mtu=${settings.mtu} " +
-                "advertisedDns=$ADVERTISED_DNS dnsUpstream=${effectiveDnsPrimary(settings)},${effectiveDnsSecondary(settings)} " +
-                "dnsgw=$TUN2SOCKS_DNS_GATEWAY"
+                "advertisedDns=${advertisedDns.joinToString(",")} " +
+                if (mapDns) {
+                    "dnsMode=hev-mapdns (SSH SlowDNS TCP-only)"
+                } else {
+                    "dnsMode=custom-via-socks5-udp"
+                }
         )
         return builder.establish()
     }
@@ -495,64 +527,72 @@ class TunnelVpnService : VpnService() {
 
     private suspend fun probeDnsThroughTunnel(gen: Long) {
         if (generation.get() != gen || !currentCoroutineContext().isActive) return
+        val socksPort = probeSocksPort
+        val dnsPrimary = probeDnsPrimary
+        if (socksPort !in 1..65535) return
         val startedAt = System.currentTimeMillis()
-        val socket = try {
-            DatagramSocket()
-        } catch (t: Throwable) {
-            if (generation.get() == gen && currentCoroutineContext().isActive) {
-                AppLog.add(
-                    LogLevel.WARN,
-                    TAG,
-                    "DNS forwarder probe failed: ${t.message ?: t.javaClass.simpleName}"
-                )
-            }
-            return
-        }
+        val socket = Socket()
         probeSocket = socket
         try {
-            socket.soTimeout = 1000
+            socket.connect(InetSocketAddress("127.0.0.1", socksPort), 5_000)
+            socket.soTimeout = 10_000
+            val input = socket.getInputStream()
+            val output = socket.getOutputStream()
+            output.write(byteArrayOf(0x05, 0x01, 0x00))
+            output.flush()
+            val greeting = readExactly(input, 2)
+            if (greeting[0].toInt() != 0x05 || greeting[1].toInt() != 0x00) {
+                throw IllegalStateException("SOCKS5 greeting rejected")
+            }
+            val dnsBytes = InetAddress.getByName(dnsPrimary).address
+            if (dnsBytes.size != 4) {
+                throw IllegalStateException("DNS probe target is not IPv4: $dnsPrimary")
+            }
+            output.write(
+                byteArrayOf(0x05, 0x01, 0x00, 0x01) + dnsBytes +
+                    byteArrayOf(0x00, 0x35)
+            )
+            output.flush()
+            val reply = readExactly(input, 4)
+            if (reply[0].toInt() != 0x05 || reply[1].toInt() != 0x00) {
+                throw IllegalStateException(
+                    "SOCKS5 connect to $dnsPrimary:53 rejected (code ${reply[1].toInt() and 0xFF})"
+                )
+            }
+            val boundLength = when (reply[3].toInt() and 0xFF) {
+                0x01 -> 4
+                0x04 -> 16
+                0x03 -> readExactly(input, 1)[0].toInt() and 0xFF
+                else -> throw IllegalStateException("SOCKS5 reply has invalid address type")
+            }
+            readExactly(input, boundLength + 2)
+            if (generation.get() != gen || !currentCoroutineContext().isActive) return
             val id = (startedAt and 0xFFFF).toInt()
             val query = buildDnsQuery(id, "example.com")
-            val target = InetAddress.getByName("127.0.0.1")
-            if (generation.get() != gen || !currentCoroutineContext().isActive) return
-            socket.send(DatagramPacket(query, query.size, target, 3053))
-            val buffer = ByteArray(2048)
-            val deadline = startedAt + 20_000
-            while (System.currentTimeMillis() < deadline) {
-                if (generation.get() != gen || !currentCoroutineContext().isActive) return
-                val response = DatagramPacket(buffer, buffer.size)
-                try {
-                    socket.receive(response)
-                } catch (_: java.net.SocketTimeoutException) {
-                    continue
-                }
-                if (generation.get() != gen) return
-                if (response.length < 8) {
-                    AppLog.add(LogLevel.WARN, TAG, "DNS forwarder probe: short response")
-                    return
-                }
-                val data = response.data
-                val responseId = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
-                val rcode = data[3].toInt() and 0x0F
-                val answers = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
-                val elapsed = System.currentTimeMillis() - startedAt
-                if (responseId == id) {
-                    AppLog.add(
-                        LogLevel.INFO,
-                        TAG,
-                        "DNS forwarder probe OK (${elapsed}ms, rcode=$rcode, answers=$answers)"
-                    )
-                } else {
-                    AppLog.add(LogLevel.WARN, TAG, "DNS forwarder probe: mismatched response id")
-                }
-                return
+            output.write(byteArrayOf((query.size shr 8).toByte(), query.size.toByte()))
+            output.write(query)
+            output.flush()
+            val lengthBytes = readExactly(input, 2)
+            val responseLength =
+                ((lengthBytes[0].toInt() and 0xFF) shl 8) or (lengthBytes[1].toInt() and 0xFF)
+            if (responseLength < 12 || responseLength > 4096) {
+                throw IllegalStateException("DNS probe response length invalid: $responseLength")
             }
-            if (generation.get() == gen) {
+            val data = readExactly(input, responseLength)
+            if (generation.get() != gen) return
+            val responseId = ((data[0].toInt() and 0xFF) shl 8) or (data[1].toInt() and 0xFF)
+            val rcode = data[3].toInt() and 0x0F
+            val answers = ((data[6].toInt() and 0xFF) shl 8) or (data[7].toInt() and 0xFF)
+            val elapsed = System.currentTimeMillis() - startedAt
+            if (responseId == id) {
                 AppLog.add(
-                    LogLevel.WARN,
+                    LogLevel.INFO,
                     TAG,
-                    "DNS forwarder probe failed after ${System.currentTimeMillis() - startedAt}ms: timeout"
+                    "DNS probe via SOCKS5 to $dnsPrimary:53 OK " +
+                        "(${elapsed}ms, rcode=$rcode, answers=$answers)"
                 )
+            } else {
+                AppLog.add(LogLevel.WARN, TAG, "DNS probe via SOCKS5: mismatched response id")
             }
         } catch (t: Throwable) {
             if (generation.get() != gen || !currentCoroutineContext().isActive) return
@@ -560,13 +600,24 @@ class TunnelVpnService : VpnService() {
             AppLog.add(
                 LogLevel.WARN,
                 TAG,
-                "DNS forwarder probe failed after ${elapsed}ms: " +
+                "DNS probe via SOCKS5 to $dnsPrimary:53 failed after ${elapsed}ms: " +
                     (t.message ?: t.javaClass.simpleName)
             )
         } finally {
             if (probeSocket === socket) probeSocket = null
             runCatching { socket.close() }
         }
+    }
+
+    private fun readExactly(input: java.io.InputStream, count: Int): ByteArray {
+        val buffer = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val read = input.read(buffer, offset, count - offset)
+            if (read < 0) throw IllegalStateException("SOCKS5 connection closed early")
+            offset += read
+        }
+        return buffer
     }
 
     private fun buildDnsQuery(id: Int, name: String): ByteArray {
@@ -627,7 +678,7 @@ class TunnelVpnService : VpnService() {
             current
         }
         client?.disconnect()
-        Tun2SocksBridge.stop()
+        HevTunnelBridge.stop()
         closeTun()
     }
 

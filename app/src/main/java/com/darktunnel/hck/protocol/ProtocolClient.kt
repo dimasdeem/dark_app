@@ -6,7 +6,7 @@ import com.darktunnel.hck.model.TunnelProtocol
 
 /**
  * Common interface for a protocol client. A working client exposes a local
- * SOCKS inbound used by tun2socks (VPN mode) or local apps (proxy mode).
+ * SOCKS inbound used by hev-socks5-tunnel (VPN mode) or local apps (proxy mode).
  */
 interface ProtocolClient {
     val protocol: TunnelProtocol

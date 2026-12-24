@@ -36,10 +36,16 @@ Invocation differs from standard Xray:
   bounded buffer; early exit during startup or later death is reported as an
   error with a bounded output tail, never as CONNECTED.
 
-Other native helpers remain bundled in `jniLibs/arm64-v8a/`:
-`libpdnsd.so`, `libtun2socks.so`, `libtun2socks-udp.so` (from target split).
+The only other native libraries bundled in `jniLibs/arm64-v8a/` are
+`libhev-socks5-tunnel.so` (DeemXray arm64-v8a build, SHA-256
+`cf93a304f86d7151ae3d87494e8613011f8dc1aa2ea478594c1b4dc1cef79a0c`, loaded
+in-process as the TUN-to-SOCKS5 bridge) and `libdnstt.so` (SSH SlowDNS
+client process). No unused native libraries are bundled.
 `extractNativeLibs=true` and `packaging.jniLibs.useLegacyPackaging=true` stay
-so executables are extracted to `nativeLibraryDir`.
+so the core executables are extracted to `nativeLibraryDir`. The hev JNI
+methods are registered on the exact class name
+`com.deemxray.hck.service.TProxyService`, kept by a stub class plus R8 keep
+rules.
 
 ## Xray-only protocols
 
@@ -54,7 +60,9 @@ conversion).
 - V2Ray Custom Config is editable as multiline raw JSON and validated on save
   and connect (JSON syntax + outbounds + SOCKS inbound rules). Existing valid
   SOCKS inbound: raw JSON is used unchanged and its port is resolved for
-  tun2socks. No SOCKS inbound: the standard SOCKS inbound is added on
+  hev-socks5-tunnel (UDP is enabled on that inbound when missing, since DNS
+  and UDP traffic reach it through hev). No SOCKS inbound: the standard
+  SOCKS inbound is added on
   `127.0.0.1:<settings.socks5Port>`; all other JSON content is preserved.
 
 ## Minimal settings
@@ -83,11 +91,15 @@ are per-process, real IPC is implemented:
   resume, so a freshly opened UI shows the real running/error state and logs.
 - Connect sends the selected profile JSON explicitly in the service Intent;
   disconnect commands from UI and notification target the `:native` service.
-- `Tun2SocksBridge` uses `libpdnsd.so` + `libtun2socks-udp.so
-  --enable-udprelay` with the Xray SOCKS port resolved by `XrayClient`
-  (`localSocksPort`), keeping the existing TUN/pdnsd/tun2socks cleanup and
-  process-death monitoring. If either helper dies, the monitor fails/reconnects
-  honestly.
+- `HevTunnelBridge` runs `libhev-socks5-tunnel.so` in-process on the TUN fd
+  (198.18.0.1/32, non-blocking) against the local SOCKS5 port resolved by the
+  protocol client (`localSocksPort`); the Xray core and the SSH/DNSTT client
+  keep running as separate processes. Xray profiles advertise the
+  custom/default IPv4 DNS servers and DNS travels through SOCKS5 UDP. SSH
+  SlowDNS is TCP-only, so it uses hev mapped DNS (`198.18.0.2`, fake-IP
+  network `240.0.0.0/4`) and domains are resolved by the SSH server; the
+  Custom DNS setting does not apply to SSH SlowDNS. If hev stops, the monitor
+  fails/reconnects honestly.
 
 ## Workflow / R8
 
@@ -113,5 +125,5 @@ created or committed.
   debug-signed release APK install, DeemXray stdin invocation and daemon/process
   lifecycle on arm64 device, geo asset extraction, custom-config SOCKS port
   handling, `:native` cross-process broadcasts/state/log visibility, settings
-  file migration, pdnsd/tun2socks runtime, and reconnect/error timing. No
+  file migration, hev-socks5-tunnel runtime, and reconnect/error timing. No
   compile/runtime success is claimed.
