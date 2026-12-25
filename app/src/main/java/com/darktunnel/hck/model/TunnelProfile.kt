@@ -116,6 +116,8 @@ data class TunnelProfile(
     val dnsttPubkey: String = "",
     val dnsttRecordType: String = "TXT",
     val dnsttEngine2: Boolean = false,
+    val udpgwHost: String = "127.0.0.1",
+    val udpgwPort: Int = 7300,
     val encryptedLockedConfig: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -144,6 +146,8 @@ data class TunnelProfile(
         put("dnsttPubkey", dnsttPubkey)
         put("dnsttRecordType", dnsttRecordType)
         put("dnsttEngine2", dnsttEngine2)
+        put("udpgwHost", udpgwHost)
+        put("udpgwPort", udpgwPort)
         put("encryptedLockedConfig", encryptedLockedConfig)
     }
 
@@ -212,6 +216,16 @@ data class TunnelProfile(
                     "dnsttEngine2",
                     json.optBoolean("dnsttE2", json.optBoolean("engine2", false))
                 ),
+                udpgwHost = json.firstString(
+                    "udpgwHost", "udpGwHost", "udpgwAddress", "udpGwAddress"
+                ).ifBlank { "127.0.0.1" },
+                udpgwPort = json.optInt(
+                    "udpgwPort",
+                    json.optInt(
+                        "udpGwPort",
+                        json.optString("udpfw", "").toIntOrNull() ?: 7300
+                    )
+                ).let { if (it in 1..65535) it else 7300 },
                 encryptedLockedConfig = json.stringOr("encryptedLockedConfig")
             )
         }

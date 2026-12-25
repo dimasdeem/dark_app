@@ -98,6 +98,12 @@ fun ProfileEditorScreen(
     var dnsttEngine2 by remember(existing) {
         mutableStateOf(existing?.dnsttEngine2 ?: false)
     }
+    var udpgwHost by remember(existing) {
+        mutableStateOf(existing?.udpgwHost ?: "127.0.0.1")
+    }
+    var udpgwPort by remember(existing) {
+        mutableStateOf((existing?.udpgwPort ?: 7300).toString())
+    }
     var error by remember { mutableStateOf<String?>(null) }
 
     val isCustomConfig = protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
@@ -253,6 +259,18 @@ fun ProfileEditorScreen(
                         "Engine 2 / XQ (-e2, UDP resolver only)",
                         dnsttEngine2
                     ) { dnsttEngine2 = it }
+                    EditorTextField(
+                        "UDPGW Host (from SSH server)",
+                        udpgwHost
+                    ) { udpgwHost = it }
+                    OutlinedTextField(
+                        value = udpgwPort,
+                        onValueChange = { udpgwPort = it.filter { c -> c.isDigit() } },
+                        label = { Text("UDPGW Port") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Text(
                         "SlowDNS: SSH login goes through the DNSTT tunnel " +
                             "to the SSH server the DNSTT server forwards to, so SSH " +
@@ -261,7 +279,10 @@ fun ProfileEditorScreen(
                             "Custom Type accepts AUTO, any qtype name, a 1F label " +
                             "(1FT5, 1FT12, 1F), TYPE28, or a number 1-65535. " +
                             "Engine 2 needs a UDP resolver and an explicit type " +
-                            "(not AUTO); leave it off for classic KCP servers.",
+                            "(not AUTO); leave it off for classic KCP servers. " +
+                            "UDP and native DNS go through BadVPN UDPGW " +
+                            "over an SSH channel; UDPGW Host/Port are as " +
+                            "seen from the SSH server (default 127.0.0.1:7300).",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -337,7 +358,9 @@ fun ProfileEditorScreen(
                         dnsttResolver = dnsttResolver,
                         dnsttPubkey = dnsttPubkey,
                         dnsttRecordType = dnsttRecordType,
-                        dnsttEngine2 = dnsttEngine2
+                        dnsttEngine2 = dnsttEngine2,
+                        udpgwHost = udpgwHost,
+                        udpgwPort = udpgwPort
                     )
                     if (validationError != null) {
                         error = validationError
@@ -368,6 +391,8 @@ fun ProfileEditorScreen(
                             dnsttRecordType = normalizeDnsttRecordType(dnsttRecordType)
                                 ?: dnsttRecordType.trim().uppercase(),
                             dnsttEngine2 = dnsttEngine2,
+                            udpgwHost = udpgwHost.trim().ifBlank { "127.0.0.1" },
+                            udpgwPort = udpgwPort.toIntOrNull() ?: 7300,
                             customConfig = if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
                                 customConfig.trim()
                             } else {
@@ -438,7 +463,9 @@ private fun validateInput(
     dnsttResolver: String,
     dnsttPubkey: String,
     dnsttRecordType: String,
-    dnsttEngine2: Boolean
+    dnsttEngine2: Boolean,
+    udpgwHost: String = "127.0.0.1",
+    udpgwPort: String = "7300"
 ): String? {
     if (name.isBlank()) return "Config Name is required"
     if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
@@ -529,6 +556,13 @@ private fun validateInput(
         }
         if (!Regex("^[0-9a-fA-F]{64}$").matches(dnsttPubkey.trim())) {
             return "DNSTT Pubkey must be 64 hex characters"
+        }
+        if (udpgwHost.isBlank() || udpgwHost.any { it.isWhitespace() }) {
+            return "UDPGW Host is invalid"
+        }
+        val parsedUdpgwPort = udpgwPort.toIntOrNull()
+        if (parsedUdpgwPort == null || parsedUdpgwPort !in 1..65535) {
+            return "UDPGW Port must be between 1 and 65535"
         }
         return null
     }

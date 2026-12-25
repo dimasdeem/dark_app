@@ -325,7 +325,7 @@ class TunnelVpnService : VpnService() {
         }
 
         if (profile.mode == TunnelMode.VPN) {
-            val mapDns = profile.protocol == TunnelProtocol.SSH_DNSTT
+            val mapDns = false
             val fd = try {
                 establishTun(settings, mapDns)
             } catch (t: Throwable) {
@@ -458,11 +458,7 @@ class TunnelVpnService : VpnService() {
             TAG,
             "Establishing TUN: $TUN_IPV4/$TUN_PREFIX mtu=${settings.mtu} " +
                 "advertisedDns=${advertisedDns.joinToString(",")} " +
-                if (mapDns) {
-                    "dnsMode=hev-mapdns (SSH SlowDNS TCP-only)"
-                } else {
-                    "dnsMode=custom-via-socks5-udp"
-                }
+                "dnsMode=native-via-socks5-udp"
         )
         return builder.establish()
     }

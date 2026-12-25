@@ -22,6 +22,8 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -102,6 +104,9 @@ class SshDnsttClient(
     private var executor: ExecutorService? = null
 
     @Volatile
+    private var udpGwClient: UdpGwClient? = null
+
+    @Volatile
     private var active = false
 
     @Volatile
@@ -118,6 +123,9 @@ class SshDnsttClient(
 
     private val clientSockets: MutableSet<Socket> =
         Collections.newSetFromMap(ConcurrentHashMap<Socket, Boolean>())
+
+    private val udpSockets: MutableSet<DatagramSocket> =
+        Collections.newSetFromMap(ConcurrentHashMap<DatagramSocket, Boolean>())
 
     override val lastError: String?
         get() = failure
@@ -251,7 +259,7 @@ class SshDnsttClient(
                 }
 
                 val socksPort = settings.socks5Port
-                startSocksServer(ssh, socksPort)
+                startSocksServer(ssh, profile, socksPort)
                 if (!ssh.isConnected || !isAlive(started)) {
                     throw IllegalStateException("SSH or DNSTT client died during startup")
                 }
@@ -260,8 +268,9 @@ class SshDnsttClient(
                 AppLog.add(
                     LogLevel.INFO,
                     TAG,
-                    "SSH over classic DNSTT connected; local SOCKS5 listening on " +
-                        "127.0.0.1:$socksPort (TCP only, DNS via hev mapped DNS)"
+                    "SSH over DNSTT connected; local SOCKS5 listening on " +
+                        "127.0.0.1:$socksPort (TCP via SSH, UDP/DNS via " +
+                        "BadVPN UDPGW ${profile.udpgwHost.trim()}:${profile.udpgwPort})"
                 )
                 true
             } catch (t: Throwable) {
@@ -287,6 +296,12 @@ class SshDnsttClient(
         val sockets = clientSockets.toList()
         clientSockets.clear()
         sockets.forEach { runCatching { it.close() } }
+        val udpGw = udpGwClient
+        udpGwClient = null
+        runCatching { udpGw?.close() }
+        val datagramSockets = udpSockets.toList()
+        udpSockets.clear()
+        datagramSockets.forEach { runCatching { it.close() } }
         val pool = executor
         executor = null
         runCatching { pool?.shutdownNow() }
@@ -331,6 +346,14 @@ class SshDnsttClient(
         }
         if (!PUBKEY_REGEX.matches(profile.dnsttPubkey.trim())) {
             return "DNSTT pubkey must be 64 hex characters"
+        }
+        if (profile.udpgwHost.isBlank() ||
+            profile.udpgwHost.any { it.isWhitespace() }
+        ) {
+            return "UDPGW host is invalid"
+        }
+        if (profile.udpgwPort !in 1..65535) {
+            return "UDPGW port must be between 1 and 65535"
         }
         return null
     }
@@ -425,11 +448,17 @@ class SshDnsttClient(
         return ssh
     }
 
-    private fun startSocksServer(ssh: Session, socksPort: Int) {
+    private fun startSocksServer(ssh: Session, profile: TunnelProfile, socksPort: Int) {
         val server = ServerSocket()
         server.reuseAddress = true
         server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), socksPort), 128)
         socksServer = server
+        val udpGw = UdpGwClient(
+            ssh,
+            profile.udpgwHost.trim().ifBlank { "127.0.0.1" },
+            profile.udpgwPort
+        )
+        udpGwClient = udpGw
         val pool = Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "ssh-dnstt-socks").apply { isDaemon = true }
         }
@@ -443,7 +472,7 @@ class SshDnsttClient(
                 }
                 clientSockets.add(client)
                 runCatching {
-                    pool.execute { handleSocksClient(ssh, client) }
+                    pool.execute { handleSocksClient(ssh, udpGw, client) }
                 }.onFailure {
                     clientSockets.remove(client)
                     runCatching { client.close() }
@@ -452,7 +481,7 @@ class SshDnsttClient(
         }
     }
 
-    private fun handleSocksClient(ssh: Session, client: Socket) {
+    private fun handleSocksClient(ssh: Session, udpGw: UdpGwClient, client: Socket) {
         var channel: ChannelDirectTCPIP? = null
         var repliedSuccess = false
         try {
@@ -493,12 +522,16 @@ class SshDnsttClient(
             val portBytes = readExactly(input, 2)
             val port = ((portBytes[0].toInt() and 0xFF) shl 8) or
                 (portBytes[1].toInt() and 0xFF)
+            if (command == 0x03) {
+                repliedSuccess = handleUdpAssociate(udpGw, client, input, output)
+                return
+            }
             if (command != 0x01) {
                 if (socksRejectLogCount.incrementAndGet() <= 10) {
                     AppLog.add(
                         LogLevel.WARN,
                         TAG,
-                        "SOCKS command $command to $host:$port rejected (TCP only)"
+                        "SOCKS command $command to $host:$port rejected"
                     )
                 }
                 writeSocksReply(output, 0x07)
@@ -554,6 +587,101 @@ class SshDnsttClient(
         }
     }
 
+    private fun handleUdpAssociate(
+        udpGw: UdpGwClient,
+        client: Socket,
+        input: InputStream,
+        output: OutputStream
+    ): Boolean {
+        val udpSocket = DatagramSocket(
+            InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0)
+        )
+        udpSockets.add(udpSocket)
+        try {
+            client.soTimeout = 0
+            writeSocksReply(output, 0x00, udpSocket.localPort)
+            if (socksLogCount.incrementAndGet() <= 60) {
+                AppLog.add(
+                    LogLevel.INFO,
+                    TAG,
+                    "SOCKS UDP ASSOCIATE on 127.0.0.1:${udpSocket.localPort} " +
+                        "via BadVPN UDPGW"
+                )
+            }
+            val pool = executor
+            if (pool != null) {
+                runCatching {
+                    pool.execute {
+                        val buffer = ByteArray(1024)
+                        runCatching {
+                            while (input.read(buffer) >= 0) {
+                            }
+                        }
+                        runCatching { udpSocket.close() }
+                    }
+                }
+            }
+            val buffer = ByteArray(65_535)
+            while (!udpSocket.isClosed) {
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    udpSocket.receive(packet)
+                } catch (_: Throwable) {
+                    break
+                }
+                val source = packet.socketAddress as? InetSocketAddress ?: continue
+                if (!source.address.isLoopbackAddress) continue
+                val data = packet.data.copyOf(packet.length)
+                if (data.size < 4) continue
+                if (data[0].toInt() != 0 || data[1].toInt() != 0) continue
+                if (data[2].toInt() != 0) continue
+                val addressType = data[3].toInt() and 0xFF
+                val addressLength = when (addressType) {
+                    0x01 -> 4
+                    0x04 -> 16
+                    else -> {
+                        if (socksRejectLogCount.incrementAndGet() <= 10) {
+                            AppLog.add(
+                                LogLevel.WARN,
+                                TAG,
+                                "SOCKS UDP address type $addressType rejected"
+                            )
+                        }
+                        continue
+                    }
+                }
+                if (data.size < 4 + addressLength + 2) continue
+                val destination = data.copyOfRange(4, 4 + addressLength)
+                val portOffset = 4 + addressLength
+                val destinationPort =
+                    ((data[portOffset].toInt() and 0xFF) shl 8) or
+                        (data[portOffset + 1].toInt() and 0xFF)
+                val payload = data.copyOfRange(portOffset + 2, data.size)
+                val sent = udpGw.send(
+                    udpSocket,
+                    source,
+                    destination,
+                    destinationPort,
+                    payload
+                )
+                if (!sent && socksRejectLogCount.incrementAndGet() <= 10) {
+                    AppLog.add(
+                        LogLevel.WARN,
+                        TAG,
+                        "SOCKS UDP to " +
+                            InetAddress.getByAddress(destination).hostAddress +
+                            ":$destinationPort dropped, UDPGW unavailable"
+                    )
+                }
+            }
+            return true
+        } finally {
+            udpGw.removeSocket(udpSocket)
+            udpSockets.remove(udpSocket)
+            runCatching { udpSocket.close() }
+        }
+    }
+
     private fun pump(input: InputStream, output: OutputStream, onEof: () -> Unit) {
         val buffer = ByteArray(16_384)
         try {
@@ -581,19 +709,19 @@ class SshDnsttClient(
         return buffer
     }
 
-    private fun writeSocksReply(output: OutputStream, reply: Int) {
+    private fun writeSocksReply(output: OutputStream, reply: Int, bindPort: Int = 0) {
         output.write(
             byteArrayOf(
                 0x05,
                 reply.toByte(),
                 0x00,
                 0x01,
+                0x7F,
                 0x00,
                 0x00,
-                0x00,
-                0x00,
-                0x00,
-                0x00
+                0x01,
+                ((bindPort shr 8) and 0xFF).toByte(),
+                (bindPort and 0xFF).toByte()
             )
         )
         output.flush()
