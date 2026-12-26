@@ -2,8 +2,6 @@ package com.darktunnel.hck.protocol
 
 import com.darktunnel.hck.DarkTunnelApplication
 import com.darktunnel.hck.model.AppSettings
-import com.darktunnel.hck.model.dnsttRecordTypeCode
-import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.state.AppLog
@@ -192,31 +190,28 @@ class SshDnsttClient(
                 val dnsttPort = pickFreePort()
                 val domain = profile.dnsttDomain.trim().trimEnd('.')
                 val pubkey = profile.dnsttPubkey.trim().lowercase()
-                val recordType = normalizeDnsttRecordType(profile.dnsttRecordType)
-                    ?: throw IllegalArgumentException(
-                        "DNSTT custom type is invalid: '${profile.dnsttRecordType.trim()}'"
-                    )
-                val recordCode = dnsttRecordTypeCode(recordType)
                 AppLog.add(
                     LogLevel.INFO,
                     TAG,
                     "Starting DNSTT: resolver=${resolver.first} ${resolver.second} " +
-                        "domain=$domain type=$recordType (qtype $recordCode) " +
-                        "engine=${if (profile.dnsttEngine2) "2/XQ" else "1/KCP"} " +
+                        "domain=$domain type=AUTO engine=2/XQ " +
                         "pubkey=${pubkey.take(8)}... local=127.0.0.1:$dnsttPort"
                 )
                 val command = mutableListOf(
                     dnsttBin.absolutePath,
                     resolver.first,
-                    resolver.second,
-                    "-utls",
-                    "none",
-                    "-type",
-                    recordType
+                    resolver.second
                 )
-                if (profile.dnsttEngine2) command.add("-e2")
+                if (resolver.first == "-doh" || resolver.first == "-dot") {
+                    command.addAll(listOf("-utls", "none"))
+                }
                 command.addAll(
-                    listOf("-pubkey", pubkey, domain, "127.0.0.1:$dnsttPort")
+                    listOf(
+                        "-pubkey", pubkey,
+                        "-type", "AUTO",
+                        "-e2",
+                        domain, "127.0.0.1:$dnsttPort"
+                    )
                 )
                 val builder = ProcessBuilder(command)
                 builder.environment()["GOMAXPROCS"] = "2"
@@ -259,7 +254,7 @@ class SshDnsttClient(
                 }
 
                 val socksPort = settings.socks5Port
-                startSocksServer(ssh, profile, socksPort)
+                startSocksServer(ssh, socksPort)
                 if (!ssh.isConnected || !isAlive(started)) {
                     throw IllegalStateException("SSH or DNSTT client died during startup")
                 }
@@ -270,7 +265,7 @@ class SshDnsttClient(
                     TAG,
                     "SSH over DNSTT connected; local SOCKS5 listening on " +
                         "127.0.0.1:$socksPort (TCP via SSH, UDP/DNS via " +
-                        "BadVPN UDPGW ${profile.udpgwHost.trim()}:${profile.udpgwPort})"
+                        "BadVPN UDPGW 127.0.0.1:7300, fallback 7200)"
                 )
                 true
             } catch (t: Throwable) {
@@ -331,29 +326,8 @@ class SshDnsttClient(
             return "DNSTT NS domain is invalid: '${profile.dnsttDomain.trim()}'"
         }
         if (profile.dnsttResolver.isBlank()) return "DNSTT DNS resolver is empty"
-        val recordType = normalizeDnsttRecordType(profile.dnsttRecordType)
-            ?: return "DNSTT custom type is invalid: '${profile.dnsttRecordType.trim()}' " +
-                "(use AUTO, a qtype name like TXT/AAAA/HTTPS, a 1F label like 1FT5, " +
-                "TYPE28, or a number 1-65535)"
-        if (profile.dnsttEngine2) {
-            if (recordType == "AUTO") {
-                return "DNSTT engine 2 (XQ) needs an explicit custom type, not AUTO"
-            }
-            val resolver = parseResolver(profile.dnsttResolver)
-            if (resolver == null || resolver.first != "-udp") {
-                return "DNSTT engine 2 (XQ) needs a UDP DNS resolver"
-            }
-        }
         if (!PUBKEY_REGEX.matches(profile.dnsttPubkey.trim())) {
             return "DNSTT pubkey must be 64 hex characters"
-        }
-        if (profile.udpgwHost.isBlank() ||
-            profile.udpgwHost.any { it.isWhitespace() }
-        ) {
-            return "UDPGW host is invalid"
-        }
-        if (profile.udpgwPort !in 1..65535) {
-            return "UDPGW port must be between 1 and 65535"
         }
         return null
     }
@@ -448,16 +422,12 @@ class SshDnsttClient(
         return ssh
     }
 
-    private fun startSocksServer(ssh: Session, profile: TunnelProfile, socksPort: Int) {
+    private fun startSocksServer(ssh: Session, socksPort: Int) {
         val server = ServerSocket()
         server.reuseAddress = true
         server.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), socksPort), 128)
         socksServer = server
-        val udpGw = UdpGwClient(
-            ssh,
-            profile.udpgwHost.trim().ifBlank { "127.0.0.1" },
-            profile.udpgwPort
-        )
+        val udpGw = UdpGwClient(ssh)
         udpGwClient = udpGw
         val pool = Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "ssh-dnstt-socks").apply { isDaemon = true }

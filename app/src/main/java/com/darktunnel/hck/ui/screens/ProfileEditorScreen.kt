@@ -43,8 +43,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darktunnel.hck.R
-import com.darktunnel.hck.model.DNSTT_RECORD_TYPES
-import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelMode
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
@@ -92,18 +90,6 @@ fun ProfileEditorScreen(
     var dnsttDomain by remember(existing) { mutableStateOf(existing?.dnsttDomain ?: "") }
     var dnsttResolver by remember(existing) { mutableStateOf(existing?.dnsttResolver ?: "") }
     var dnsttPubkey by remember(existing) { mutableStateOf(existing?.dnsttPubkey ?: "") }
-    var dnsttRecordType by remember(existing) {
-        mutableStateOf(existing?.dnsttRecordType ?: "TXT")
-    }
-    var dnsttEngine2 by remember(existing) {
-        mutableStateOf(existing?.dnsttEngine2 ?: false)
-    }
-    var udpgwHost by remember(existing) {
-        mutableStateOf(existing?.udpgwHost ?: "127.0.0.1")
-    }
-    var udpgwPort by remember(existing) {
-        mutableStateOf((existing?.udpgwPort ?: 7300).toString())
-    }
     var error by remember { mutableStateOf<String?>(null) }
 
     val isCustomConfig = protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
@@ -228,61 +214,16 @@ fun ProfileEditorScreen(
                         dnsttResolver = it
                     }
                     EditorTextField("DNSTT Pubkey (64 hex)", dnsttPubkey) { dnsttPubkey = it }
-                    EditorTextField(
-                        "Custom Type (AUTO, TXT, AAAA, 1FT5, TYPE28, 28)",
-                        dnsttRecordType
-                    ) {
-                        dnsttRecordType = it
-                    }
-                    FieldLabel("Record Type")
-                    DNSTT_RECORD_TYPES.chunked(4).forEach { rowItems ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            rowItems.forEach { type ->
-                                FilterChip(
-                                    selected = dnsttRecordType.trim()
-                                        .equals(type, ignoreCase = true),
-                                    onClick = { dnsttRecordType = type },
-                                    label = { Text(type, fontSize = 12.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = AccentBlue.copy(alpha = 0.22f),
-                                        selectedLabelColor = AccentBlue,
-                                        labelColor = TextSecondary
-                                    )
-                                )
-                            }
-                        }
-                    }
-                    RowLabeledSwitch(
-                        "Engine 2 / XQ (-e2, UDP resolver only)",
-                        dnsttEngine2
-                    ) { dnsttEngine2 = it }
-                    EditorTextField(
-                        "UDPGW Host (from SSH server)",
-                        udpgwHost
-                    ) { udpgwHost = it }
-                    OutlinedTextField(
-                        value = udpgwPort,
-                        onValueChange = { udpgwPort = it.filter { c -> c.isDigit() } },
-                        label = { Text("UDPGW Port") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                     Text(
                         "SlowDNS: SSH login goes through the DNSTT tunnel " +
                             "to the SSH server the DNSTT server forwards to, so SSH " +
                             "Host/Port above are the account details from your " +
                             "provider. The DNS resolver must reach the NS domain. " +
-                            "Custom Type accepts AUTO, any qtype name, a 1F label " +
-                            "(1FT5, 1FT12, 1F), TYPE28, or a number 1-65535. " +
-                            "Engine 2 needs a UDP resolver and an explicit type " +
-                            "(not AUTO); leave it off for classic KCP servers. " +
+                            "DNSTT always runs XQ with automatic record type " +
+                            "selection inside the client. " +
                             "UDP and native DNS go through BadVPN UDPGW " +
-                            "over an SSH channel; UDPGW Host/Port are as " +
-                            "seen from the SSH server (default 127.0.0.1:7300).",
+                            "over an SSH channel to 127.0.0.1:7300 on the " +
+                            "SSH server, with 7200 as fallback.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -356,11 +297,7 @@ fun ProfileEditorScreen(
                         sshPassword = sshPassword,
                         dnsttDomain = dnsttDomain,
                         dnsttResolver = dnsttResolver,
-                        dnsttPubkey = dnsttPubkey,
-                        dnsttRecordType = dnsttRecordType,
-                        dnsttEngine2 = dnsttEngine2,
-                        udpgwHost = udpgwHost,
-                        udpgwPort = udpgwPort
+                        dnsttPubkey = dnsttPubkey
                     )
                     if (validationError != null) {
                         error = validationError
@@ -388,11 +325,6 @@ fun ProfileEditorScreen(
                             dnsttDomain = dnsttDomain.trim().trimEnd('.'),
                             dnsttResolver = dnsttResolver.trim(),
                             dnsttPubkey = dnsttPubkey.trim().lowercase(),
-                            dnsttRecordType = normalizeDnsttRecordType(dnsttRecordType)
-                                ?: dnsttRecordType.trim().uppercase(),
-                            dnsttEngine2 = dnsttEngine2,
-                            udpgwHost = udpgwHost.trim().ifBlank { "127.0.0.1" },
-                            udpgwPort = udpgwPort.toIntOrNull() ?: 7300,
                             customConfig = if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
                                 customConfig.trim()
                             } else {
@@ -461,11 +393,7 @@ private fun validateInput(
     sshPassword: String,
     dnsttDomain: String,
     dnsttResolver: String,
-    dnsttPubkey: String,
-    dnsttRecordType: String,
-    dnsttEngine2: Boolean,
-    udpgwHost: String = "127.0.0.1",
-    udpgwPort: String = "7300"
+    dnsttPubkey: String
 ): String? {
     if (name.isBlank()) return "Config Name is required"
     if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
@@ -545,24 +473,8 @@ private fun validateInput(
             val portError = resolverPortError(authority)
             if (portError != null) return portError
         }
-        val normalizedType = normalizeDnsttRecordType(dnsttRecordType)
-            ?: return "Custom Type is invalid: use AUTO, a qtype name like " +
-                "TXT/AAAA/HTTPS, a 1F label like 1FT5, TYPE28, or a number 1-65535"
-        if (dnsttEngine2 && normalizedType == "AUTO") {
-            return "Engine 2 / XQ needs an explicit Custom Type, not AUTO"
-        }
-        if (dnsttEngine2 && resolverKind != "udp") {
-            return "Engine 2 / XQ needs a UDP DNS Resolver"
-        }
         if (!Regex("^[0-9a-fA-F]{64}$").matches(dnsttPubkey.trim())) {
             return "DNSTT Pubkey must be 64 hex characters"
-        }
-        if (udpgwHost.isBlank() || udpgwHost.any { it.isWhitespace() }) {
-            return "UDPGW Host is invalid"
-        }
-        val parsedUdpgwPort = udpgwPort.toIntOrNull()
-        if (parsedUdpgwPort == null || parsedUdpgwPort !in 1..65535) {
-            return "UDPGW Port must be between 1 and 65535"
         }
         return null
     }

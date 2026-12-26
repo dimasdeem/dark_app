@@ -15,9 +15,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class UdpGwClient(
-    private val ssh: Session,
-    private val host: String,
-    private val port: Int
+    private val ssh: Session
 ) {
     private class UdpSession(
         val key: String,
@@ -51,6 +49,9 @@ class UdpGwClient(
     private var closed = false
 
     private var nextConid = 1
+
+    @Volatile
+    private var preferredPort = DEFAULT_PORT
 
     fun send(
         socket: DatagramSocket,
@@ -153,44 +154,59 @@ class UdpGwClient(
             channel = null
             channelOutput = null
             runCatching { stale?.disconnect() }
-            return try {
-                val opened = ssh.openChannel("direct-tcpip") as ChannelDirectTCPIP
-                opened.setHost(host)
-                opened.setPort(port)
-                opened.setOrgIPAddress("127.0.0.1")
-                opened.setOrgPort(0)
-                val input = opened.inputStream
-                val output = opened.outputStream
-                opened.connect(CHANNEL_CONNECT_TIMEOUT_MS)
-                if (closed) {
-                    runCatching { opened.disconnect() }
-                    return null
-                }
-                channel = opened
-                channelOutput = output
-                AppLog.add(
-                    LogLevel.INFO,
-                    TAG,
-                    "UDPGW channel open via SSH to $host:$port"
-                )
-                thread(isDaemon = true, name = "udpgw-read") {
-                    readLoop(opened, input, output)
-                }
-                thread(isDaemon = true, name = "udpgw-keepalive") {
-                    keepaliveLoop(opened, output)
-                }
-                output
-            } catch (t: Throwable) {
-                if (errorLogCount.incrementAndGet() <= 10) {
+            val candidates = listOf(preferredPort, DEFAULT_PORT, FALLBACK_PORT).distinct()
+            var lastFailure: Throwable? = null
+            for (candidatePort in candidates) {
+                try {
+                    val opened = ssh.openChannel("direct-tcpip") as ChannelDirectTCPIP
+                    opened.setHost(DEFAULT_HOST)
+                    opened.setPort(candidatePort)
+                    opened.setOrgIPAddress("127.0.0.1")
+                    opened.setOrgPort(0)
+                    val input = opened.inputStream
+                    val output = opened.outputStream
+                    opened.connect(CHANNEL_CONNECT_TIMEOUT_MS)
+                    if (closed) {
+                        runCatching { opened.disconnect() }
+                        return null
+                    }
+                    channel = opened
+                    channelOutput = output
+                    preferredPort = candidatePort
                     AppLog.add(
-                        LogLevel.WARN,
+                        LogLevel.INFO,
                         TAG,
-                        "UDPGW channel to $host:$port failed: " +
-                            (t.message?.take(160) ?: t.javaClass.simpleName)
+                        "UDPGW channel open via SSH to $DEFAULT_HOST:$candidatePort"
                     )
+                    thread(isDaemon = true, name = "udpgw-read") {
+                        readLoop(opened, input, output)
+                    }
+                    thread(isDaemon = true, name = "udpgw-keepalive") {
+                        keepaliveLoop(opened, output)
+                    }
+                    return output
+                } catch (t: Throwable) {
+                    lastFailure = t
+                    if (errorLogCount.incrementAndGet() <= 10) {
+                        AppLog.add(
+                            LogLevel.WARN,
+                            TAG,
+                            "UDPGW channel to $DEFAULT_HOST:$candidatePort failed: " +
+                                (t.message?.take(160) ?: t.javaClass.simpleName)
+                        )
+                    }
+                    if (closed || !ssh.isConnected) return null
                 }
-                null
             }
+            if (lastFailure != null && errorLogCount.incrementAndGet() <= 10) {
+                AppLog.add(
+                    LogLevel.WARN,
+                    TAG,
+                    "UDPGW unavailable on $DEFAULT_HOST:$DEFAULT_PORT and " +
+                        "$DEFAULT_HOST:$FALLBACK_PORT"
+                )
+            }
+            return null
         }
     }
 
@@ -367,6 +383,9 @@ class UdpGwClient(
 
     private companion object {
         const val TAG = "UDPGW"
+        const val DEFAULT_HOST = "127.0.0.1"
+        const val DEFAULT_PORT = 7300
+        const val FALLBACK_PORT = 7200
         const val FLAG_KEEPALIVE = 1
         const val FLAG_REBIND = 2
         const val FLAG_IPV6 = 8
