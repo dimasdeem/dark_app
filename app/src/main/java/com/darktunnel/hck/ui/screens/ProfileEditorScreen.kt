@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.darktunnel.hck.R
+import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelMode
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
@@ -90,6 +91,9 @@ fun ProfileEditorScreen(
     var dnsttDomain by remember(existing) { mutableStateOf(existing?.dnsttDomain ?: "") }
     var dnsttResolver by remember(existing) { mutableStateOf(existing?.dnsttResolver ?: "") }
     var dnsttPubkey by remember(existing) { mutableStateOf(existing?.dnsttPubkey ?: "") }
+    var dnsttRecordType by remember(existing) {
+        mutableStateOf(existing?.dnsttRecordType ?: "AUTO")
+    }
     var error by remember { mutableStateOf<String?>(null) }
 
     val isCustomConfig = protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG
@@ -214,13 +218,20 @@ fun ProfileEditorScreen(
                         dnsttResolver = it
                     }
                     EditorTextField("DNSTT Pubkey (64 hex)", dnsttPubkey) { dnsttPubkey = it }
+                    EditorTextField(
+                        "Custom Qtype (AUTO, SPF, DHCID, WKS, TYPE99, 99)",
+                        dnsttRecordType
+                    ) {
+                        dnsttRecordType = it
+                    }
                     Text(
                         "SlowDNS: SSH login goes through the DNSTT tunnel " +
                             "to the SSH server the DNSTT server forwards to, so SSH " +
                             "Host/Port above are the account details from your " +
                             "provider. The DNS resolver must reach the NS domain. " +
-                            "DNSTT always runs XQ with automatic record type " +
-                            "selection inside the client. " +
+                            "DNSTT always runs XQ. Custom Qtype accepts " +
+                            "AUTO, any qtype name, a 1F label, TYPE99, " +
+                            "or a number 1-65535. " +
                             "UDP and native DNS go through BadVPN UDPGW " +
                             "over an SSH channel to 127.0.0.1:7300 on the " +
                             "SSH server, with 7200 as fallback.",
@@ -297,7 +308,8 @@ fun ProfileEditorScreen(
                         sshPassword = sshPassword,
                         dnsttDomain = dnsttDomain,
                         dnsttResolver = dnsttResolver,
-                        dnsttPubkey = dnsttPubkey
+                        dnsttPubkey = dnsttPubkey,
+                        dnsttRecordType = dnsttRecordType
                     )
                     if (validationError != null) {
                         error = validationError
@@ -325,6 +337,8 @@ fun ProfileEditorScreen(
                             dnsttDomain = dnsttDomain.trim().trimEnd('.'),
                             dnsttResolver = dnsttResolver.trim(),
                             dnsttPubkey = dnsttPubkey.trim().lowercase(),
+                            dnsttRecordType = normalizeDnsttRecordType(dnsttRecordType)
+                                ?: dnsttRecordType.trim().uppercase(),
                             customConfig = if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
                                 customConfig.trim()
                             } else {
@@ -393,7 +407,8 @@ private fun validateInput(
     sshPassword: String,
     dnsttDomain: String,
     dnsttResolver: String,
-    dnsttPubkey: String
+    dnsttPubkey: String,
+    dnsttRecordType: String
 ): String? {
     if (name.isBlank()) return "Config Name is required"
     if (protocol == TunnelProtocol.V2RAY_CUSTOM_CONFIG) {
@@ -472,6 +487,10 @@ private fun validateInput(
             }
             val portError = resolverPortError(authority)
             if (portError != null) return portError
+        }
+        if (normalizeDnsttRecordType(dnsttRecordType) == null) {
+            return "Custom Qtype is invalid: use AUTO, a qtype name like " +
+                "SPF/DHCID/WKS, TYPE99, or a number 1-65535"
         }
         if (!Regex("^[0-9a-fA-F]{64}$").matches(dnsttPubkey.trim())) {
             return "DNSTT Pubkey must be 64 hex characters"

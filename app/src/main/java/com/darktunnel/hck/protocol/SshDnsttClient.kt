@@ -2,6 +2,8 @@ package com.darktunnel.hck.protocol
 
 import com.darktunnel.hck.DarkTunnelApplication
 import com.darktunnel.hck.model.AppSettings
+import com.darktunnel.hck.model.dnsttRecordTypeCode
+import com.darktunnel.hck.model.normalizeDnsttRecordType
 import com.darktunnel.hck.model.TunnelProfile
 import com.darktunnel.hck.model.TunnelProtocol
 import com.darktunnel.hck.state.AppLog
@@ -190,11 +192,16 @@ class SshDnsttClient(
                 val dnsttPort = pickFreePort()
                 val domain = profile.dnsttDomain.trim().trimEnd('.')
                 val pubkey = profile.dnsttPubkey.trim().lowercase()
+                val recordType = normalizeDnsttRecordType(profile.dnsttRecordType)
+                    ?: throw IllegalArgumentException(
+                        "DNSTT custom qtype is invalid: '${profile.dnsttRecordType.trim()}'"
+                    )
+                val recordCode = dnsttRecordTypeCode(recordType)
                 AppLog.add(
                     LogLevel.INFO,
                     TAG,
                     "Starting DNSTT: resolver=${resolver.first} ${resolver.second} " +
-                        "domain=$domain type=AUTO engine=2/XQ " +
+                        "domain=$domain type=$recordType" + (recordCode?.let { " (qtype $it)" } ?: "") + " engine=2/XQ " +
                         "pubkey=${pubkey.take(8)}... local=127.0.0.1:$dnsttPort"
                 )
                 val command = mutableListOf(
@@ -208,7 +215,7 @@ class SshDnsttClient(
                 command.addAll(
                     listOf(
                         "-pubkey", pubkey,
-                        "-type", "AUTO",
+                        "-type", recordType,
                         "-e2",
                         domain, "127.0.0.1:$dnsttPort"
                     )
@@ -326,6 +333,11 @@ class SshDnsttClient(
             return "DNSTT NS domain is invalid: '${profile.dnsttDomain.trim()}'"
         }
         if (profile.dnsttResolver.isBlank()) return "DNSTT DNS resolver is empty"
+        if (normalizeDnsttRecordType(profile.dnsttRecordType) == null) {
+            return "DNSTT custom qtype is invalid: '${profile.dnsttRecordType.trim()}' " +
+                "(use AUTO, a qtype name like SPF/DHCID/WKS, TYPE99, " +
+                "or a number 1-65535)"
+        }
         if (!PUBKEY_REGEX.matches(profile.dnsttPubkey.trim())) {
             return "DNSTT pubkey must be 64 hex characters"
         }
